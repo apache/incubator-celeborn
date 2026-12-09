@@ -2547,8 +2547,7 @@ public class RatisMasterStatusSystemSuiteJ {
   }
 
   @Test
-  public void testWorkerHeartbeatNormalRemovesDecommissionWorker()
-      throws InterruptedException, IOException {
+  public void testRecommissionHeartbeatRemovesDecommissionWorker() throws InterruptedException {
     AbstractMetaManager statusSystem = pickLeaderStatusSystem();
     Assert.assertNotNull(statusSystem);
 
@@ -2574,41 +2573,18 @@ public class RatisMasterStatusSystemSuiteJ {
         disks2,
         userResourceConsumption2,
         getNewReqeustId());
-    statusSystem.handleRegisterWorker(
-        HOSTNAME3,
-        RPCPORT3,
-        PUSHPORT3,
-        FETCHPORT3,
-        REPLICATEPORT3,
-        INTERNALPORT3,
-        NETWORK_LOCATION3,
-        disks3,
-        userResourceConsumption3,
-        getNewReqeustId());
 
     WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
     WorkerInfo worker2 = new WorkerInfo(HOSTNAME2, RPCPORT2, PUSHPORT2, FETCHPORT2, REPLICATEPORT2);
-    statusSystem.handleReportWorkerDecommission(Arrays.asList(worker1, worker2), getNewReqeustId());
-    statusSystem.handleWorkerHeartbeat(
-        HOSTNAME1,
-        RPCPORT1,
-        PUSHPORT1,
-        FETCHPORT1,
-        REPLICATEPORT1,
-        disks1,
-        userResourceConsumption1,
-        1,
-        false,
-        new WorkerStatus(
-            PbWorkerStatus.State.InDecommissionThenIdle.getNumber(), System.currentTimeMillis()),
+    statusSystem.handleWorkerEvent(
+        WorkerEventType.DecommissionThenIdle.getNumber(),
+        Arrays.asList(worker1, worker2),
         getNewReqeustId());
-    Thread.sleep(3000L);
-    Set<WorkerInfo> bothWorkers = new HashSet<>(Arrays.asList(worker1, worker2));
-    for (HAMasterMetaManager system : Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3)) {
-      Assert.assertEquals(bothWorkers, new HashSet<>(system.decommissionWorkers));
-      Assert.assertFalse(system.availableWorkers.contains(worker1));
-    }
-
+    statusSystem.handleReportWorkerDecommission(Arrays.asList(worker1, worker2), getNewReqeustId());
+    statusSystem.handleWorkerEvent(
+        WorkerEventType.Recommission.getNumber(),
+        Collections.singletonList(worker1),
+        getNewReqeustId());
     statusSystem.handleWorkerHeartbeat(
         HOSTNAME1,
         RPCPORT1,
@@ -2621,22 +2597,72 @@ public class RatisMasterStatusSystemSuiteJ {
         false,
         WorkerStatus.normalWorkerStatus(),
         getNewReqeustId());
-    Thread.sleep(3000L);
-    for (HAMasterMetaManager system : Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3)) {
-      Assert.assertEquals(
-          Collections.singleton(worker2), new HashSet<>(system.decommissionWorkers));
-      Assert.assertTrue(system.availableWorkers.contains(worker1));
-    }
+    List<HAMasterMetaManager> systems = Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3);
+    waitFor(
+        () ->
+            systems.stream()
+                .allMatch(
+                    system ->
+                        Collections.singleton(worker2)
+                                .equals(new HashSet<>(system.decommissionWorkers))
+                            && system.availableWorkers.contains(worker1)),
+        "the recommissioned worker to leave decommissionWorkers on all masters");
+  }
 
+  @Test
+  public void testSnapshotRestoredMasterAgreesOnRecommission() throws IOException {
+    WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    long t = System.currentTimeMillis();
+    HAMasterMetaManager live = new HAMasterMetaManager(mockRpcEnv, new CelebornConf());
+    live.updateRegisterWorkerMeta(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1);
+    live.updateWorkerEventMeta(
+        WorkerEventType.DecommissionThenIdle.getNumber(), Collections.singletonList(worker1));
+    live.updateMetaByReportWorkerDecommission(Collections.singletonList(worker1));
+    live.updateWorkerHeartbeatMeta(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        disks1,
+        t,
+        new WorkerStatus(PbWorkerStatus.State.Idle.getNumber(), t + 1_000),
+        false);
+    live.updateWorkerEventMeta(
+        WorkerEventType.Recommission.getNumber(), Collections.singletonList(worker1));
+
+    // A restored master loses the worker status, but not the event or decommissionWorkers.
+    HAMasterMetaManager restored = new HAMasterMetaManager(mockRpcEnv, new CelebornConf());
     File snapshot = Files.createTempFile("celeborn-meta", ".snapshot").toFile();
     try {
-      STATUSSYSTEM1.writeMetaInfoToFile(snapshot);
-      HAMasterMetaManager restored = new HAMasterMetaManager(mockRpcEnv, new CelebornConf());
+      live.writeMetaInfoToFile(snapshot);
       restored.restoreMetaFromFile(snapshot);
-      Assert.assertEquals(
-          Collections.singleton(worker2), new HashSet<>(restored.decommissionWorkers));
     } finally {
       snapshot.delete();
+    }
+    Assert.assertEquals(
+        Collections.singleton(worker1), new HashSet<>(restored.decommissionWorkers));
+
+    for (HAMasterMetaManager system : Arrays.asList(live, restored)) {
+      system.updateWorkerHeartbeatMeta(
+          HOSTNAME1,
+          RPCPORT1,
+          PUSHPORT1,
+          FETCHPORT1,
+          REPLICATEPORT1,
+          disks1,
+          t,
+          new WorkerStatus(PbWorkerStatus.State.Normal.getNumber(), t + 2_000),
+          false);
+      Assert.assertTrue(system.decommissionWorkers.isEmpty());
     }
   }
 

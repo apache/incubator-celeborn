@@ -27,6 +27,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
+import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -152,7 +153,8 @@ public class HeartbeatAggregator {
     }
   }
 
-  private void flush() {
+  @VisibleForTesting
+  void flush() {
     submissionLock.lock();
     try {
       List<ResourceProtos.WorkerHeartbeatRequest> drainedWorkers;
@@ -182,13 +184,8 @@ public class HeartbeatAggregator {
 
   /** WorkerLost/RegisterWorker etc.: flush the worker's pending heartbeat before submitting. */
   public void submitWorkerLifecycle(String workerKey, ResourceRequest lifecycleRequest) {
-    submitWorkersLifecycle(Collections.singletonList(workerKey), lifecycleRequest);
-  }
-
-  /** ReportWorkerDecommission etc.: flush the workers' pending heartbeats before submitting. */
-  public void submitWorkersLifecycle(
-      Collection<String> workerKeys, ResourceRequest lifecycleRequest) {
-    submitWithOrdering(Collections.emptyList(), workerKeys, lifecycleRequest);
+    submitWithOrdering(
+        Collections.emptyList(), Collections.singletonList(workerKey), lifecycleRequest);
   }
 
   // Flushes pending heartbeats of the affected apps/workers first, then submits the lifecycle

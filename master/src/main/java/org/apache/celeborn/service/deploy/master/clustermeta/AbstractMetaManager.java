@@ -24,7 +24,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
@@ -53,6 +52,7 @@ import org.apache.celeborn.common.metrics.WorkerStats;
 import org.apache.celeborn.common.network.CelebornRackResolver;
 import org.apache.celeborn.common.protocol.PbSnapshotMetaInfo;
 import org.apache.celeborn.common.protocol.PbWorkerStatus;
+import org.apache.celeborn.common.protocol.WorkerEventType;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 import org.apache.celeborn.common.rpc.RpcEnv;
 import org.apache.celeborn.common.util.JavaUtils;
@@ -340,7 +340,6 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     WorkerInfo worker =
         new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort, -1, disks, null);
     AtomicLong availableSlots = new AtomicLong();
-    AtomicBoolean recommissioned = new AtomicBoolean();
     LOG.debug("update worker {}:{} heartbeat {}", host, rpcPort, disks);
     synchronized (workersMap) {
       Optional<WorkerInfo> workerInfo = Optional.ofNullable(workersMap.get(worker.toUniqueId()));
@@ -349,15 +348,6 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
             info.updateThenGetDiskInfos(disks, Option.apply(estimatedPartitionSize));
             availableSlots.set(info.totalAvailableSlots());
             info.lastHeartbeat_$eq(time);
-            WorkerStatus previous = info.getWorkerStatus();
-            // Only a Normal newer than a heartbeat-reported drain state is a recommission. A late
-            // Normal RPC or one compared to the register-time placeholder must not count.
-            PbWorkerStatus.State previousState = previous.getState();
-            recommissioned.set(
-                workerStatus.getState() == PbWorkerStatus.State.Normal
-                    && (previousState == PbWorkerStatus.State.InDecommissionThenIdle
-                        || previousState == PbWorkerStatus.State.Idle)
-                    && workerStatus.getStateStartTime() > previous.getStateStartTime());
             info.setWorkerStatus(workerStatus);
             info.setWorkLoad(highWorkload);
           });
@@ -366,9 +356,21 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     WorkerEventInfo workerEventInfo = workerEventInfos.get(worker);
     if (workerEventInfo != null
         && WorkerStatusUtils.meetFinalState(workerEventInfo, workerStatus)) {
-      workerEventInfos.remove(worker);
-      if (workerStatus.getState() == PbWorkerStatus.State.Normal) {
-        shutdownWorkers.remove(worker);
+      // Under the lock that guards event updates and decommission reports, and only if the event
+      // was not replaced meanwhile, so a re-issued event and its decommission report are kept.
+      synchronized (workersMap) {
+        if (workerEventInfos.remove(worker, workerEventInfo)
+            && workerStatus.getState() == PbWorkerStatus.State.Normal) {
+          shutdownWorkers.remove(worker);
+          // Recommission reaches a worker only through this event, so its Normal heartbeat
+          // confirms the worker is back, whatever drain state this master saw before.
+          if (workerEventInfo.getEventType() == WorkerEventType.Recommission
+              && decommissionWorkers.remove(worker)) {
+            LOG.info(
+                "Worker {} is recommissioned, removed from decommission workers",
+                worker.toUniqueId());
+          }
+        }
       }
     }
 
@@ -407,13 +409,8 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       }
     }
 
+    // try to update the available workers if the worker status is Normal
     if (workerStatus.getState() == PbWorkerStatus.State.Normal) {
-      synchronized (workersMap) {
-        if (recommissioned.get() && decommissionWorkers.remove(worker)) {
-          LOG.info(
-              "Worker {} is Normal again, removed from decommission workers", worker.toUniqueId());
-        }
-      }
       updateAvailableWorkers(worker);
     }
   }
