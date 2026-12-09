@@ -211,6 +211,6 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
 
   @Override
   public void handleReportWorkerDecommission(List<WorkerInfo> workers, String requestId) {
-    updateMetaByReportWorkerDecommission(workers);
+    updateMetaByReportWorkerDecommission(workers, requestId);
   }
 }

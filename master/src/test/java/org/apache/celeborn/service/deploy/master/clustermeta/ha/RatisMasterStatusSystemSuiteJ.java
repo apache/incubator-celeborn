@@ -52,6 +52,7 @@ import org.apache.celeborn.common.exception.CelebornRuntimeException;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.ApplicationMeta;
 import org.apache.celeborn.common.meta.DiskInfo;
+import org.apache.celeborn.common.meta.WorkerEventInfo;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.metrics.WorkerStats;
@@ -2585,6 +2586,102 @@ public class RatisMasterStatusSystemSuiteJ {
         WorkerEventType.Recommission.getNumber(),
         Collections.singletonList(worker1),
         getNewReqeustId());
+    List<HAMasterMetaManager> systems = Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3);
+    deliverRecommissionToWorker1(statusSystem, systems, worker1);
+    heartbeatWorker1(statusSystem, PbWorkerStatus.State.Normal);
+    waitFor(
+        () ->
+            systems.stream()
+                .allMatch(
+                    system ->
+                        Collections.singleton(worker2)
+                                .equals(new HashSet<>(system.decommissionWorkers))
+                            && system.availableWorkers.contains(worker1)),
+        "the recommissioned worker to leave decommissionWorkers on all masters");
+  }
+
+  @Test
+  public void testDecommissionReportRetryAfterRecommissionIsIgnored() throws InterruptedException {
+    AbstractMetaManager statusSystem = pickLeaderStatusSystem();
+    Assert.assertNotNull(statusSystem);
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        getNewReqeustId());
+    WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    List<WorkerInfo> workers = Collections.singletonList(worker1);
+    List<HAMasterMetaManager> systems = Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3);
+    // MasterClient keeps one request ID across the retries of a report.
+    String reportId = getNewReqeustId();
+    statusSystem.handleWorkerEvent(
+        WorkerEventType.DecommissionThenIdle.getNumber(), workers, getNewReqeustId());
+    statusSystem.handleReportWorkerDecommission(workers, reportId);
+    heartbeatWorker1(statusSystem, PbWorkerStatus.State.Idle);
+    statusSystem.handleWorkerEvent(
+        WorkerEventType.Recommission.getNumber(), workers, getNewReqeustId());
+    deliverRecommissionToWorker1(statusSystem, systems, worker1);
+    heartbeatWorker1(statusSystem, PbWorkerStatus.State.Normal);
+    waitFor(
+        () ->
+            systems.stream()
+                .allMatch(
+                    system ->
+                        !system.decommissionWorkers.contains(worker1)
+                            && system.availableWorkers.contains(worker1)),
+        "the recommissioned worker to leave decommissionWorkers on all masters");
+
+    // The original attempt of the acknowledged report lands after the recommission. Raft applies
+    // in order, so once a later registration is applied everywhere, the late report has been too.
+    statusSystem.handleReportWorkerDecommission(workers, reportId);
+    statusSystem.handleRegisterWorker(
+        HOSTNAME2,
+        RPCPORT2,
+        PUSHPORT2,
+        FETCHPORT2,
+        REPLICATEPORT2,
+        INTERNALPORT2,
+        NETWORK_LOCATION2,
+        disks2,
+        userResourceConsumption2,
+        getNewReqeustId());
+    WorkerInfo worker2 = new WorkerInfo(HOSTNAME2, RPCPORT2, PUSHPORT2, FETCHPORT2, REPLICATEPORT2);
+    waitFor(
+        () ->
+            systems.stream()
+                .allMatch(system -> system.workersMap.containsKey(worker2.toUniqueId())),
+        "a later registration to apply on all masters");
+    for (HAMasterMetaManager system : systems) {
+      Assert.assertFalse(system.decommissionWorkers.contains(worker1));
+    }
+  }
+
+  /**
+   * Applies an Idle heartbeat whose reply carries Recommission. Waits for it on all masters, so the
+   * aggregator does not coalesce it with the next heartbeat.
+   */
+  private void deliverRecommissionToWorker1(
+      AbstractMetaManager statusSystem, List<HAMasterMetaManager> systems, WorkerInfo worker1)
+      throws InterruptedException {
+    heartbeatWorker1(statusSystem, PbWorkerStatus.State.Idle);
+    waitFor(
+        () ->
+            systems.stream()
+                .allMatch(
+                    system -> {
+                      WorkerEventInfo event = system.workerEventInfos.get(worker1);
+                      return event != null && event.isDelivered();
+                    }),
+        "the Recommission event to be delivered on all masters");
+  }
+
+  private void heartbeatWorker1(AbstractMetaManager statusSystem, PbWorkerStatus.State state) {
     statusSystem.handleWorkerHeartbeat(
         HOSTNAME1,
         RPCPORT1,
@@ -2595,18 +2692,8 @@ public class RatisMasterStatusSystemSuiteJ {
         userResourceConsumption1,
         1,
         false,
-        WorkerStatus.normalWorkerStatus(),
+        new WorkerStatus(state.getNumber(), System.currentTimeMillis()),
         getNewReqeustId());
-    List<HAMasterMetaManager> systems = Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3);
-    waitFor(
-        () ->
-            systems.stream()
-                .allMatch(
-                    system ->
-                        Collections.singleton(worker2)
-                                .equals(new HashSet<>(system.decommissionWorkers))
-                            && system.availableWorkers.contains(worker1)),
-        "the recommissioned worker to leave decommissionWorkers on all masters");
   }
 
   @Test
@@ -2625,7 +2712,8 @@ public class RatisMasterStatusSystemSuiteJ {
         disks1);
     live.updateWorkerEventMeta(
         WorkerEventType.DecommissionThenIdle.getNumber(), Collections.singletonList(worker1));
-    live.updateMetaByReportWorkerDecommission(Collections.singletonList(worker1));
+    live.updateMetaByReportWorkerDecommission(
+        Collections.singletonList(worker1), getNewReqeustId());
     live.updateWorkerHeartbeatMeta(
         HOSTNAME1,
         RPCPORT1,
@@ -2638,6 +2726,17 @@ public class RatisMasterStatusSystemSuiteJ {
         false);
     live.updateWorkerEventMeta(
         WorkerEventType.Recommission.getNumber(), Collections.singletonList(worker1));
+    // The reply to this Idle heartbeat delivers Recommission.
+    live.updateWorkerHeartbeatMeta(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        disks1,
+        t,
+        new WorkerStatus(PbWorkerStatus.State.Idle.getNumber(), t + 1_000),
+        false);
 
     // A restored master loses the worker status, but not the event or decommissionWorkers.
     HAMasterMetaManager restored = new HAMasterMetaManager(mockRpcEnv, new CelebornConf());
@@ -2650,6 +2749,7 @@ public class RatisMasterStatusSystemSuiteJ {
     }
     Assert.assertEquals(
         Collections.singleton(worker1), new HashSet<>(restored.decommissionWorkers));
+    Assert.assertTrue(restored.workerEventInfos.get(worker1).isDelivered());
 
     for (HAMasterMetaManager system : Arrays.asList(live, restored)) {
       system.updateWorkerHeartbeatMeta(

@@ -584,13 +584,15 @@ object PbSerDeUtils {
     PbWorkerEventInfo.newBuilder()
       .setEventStartTime(workerEventInfo.getEventStartTime)
       .setWorkerEventType(workerEventInfo.getEventType)
+      .setDelivered(workerEventInfo.isDelivered)
       .build()
   }
 
   def fromPbWorkerEventInfo(pbWorkerEventInfo: PbWorkerEventInfo): WorkerEventInfo = {
     new WorkerEventInfo(
       pbWorkerEventInfo.getWorkerEventType.getNumber,
-      pbWorkerEventInfo.getEventStartTime)
+      pbWorkerEventInfo.getEventStartTime,
+      pbWorkerEventInfo.getDelivered)
   }
 
   private def toPackedPartitionLocation(

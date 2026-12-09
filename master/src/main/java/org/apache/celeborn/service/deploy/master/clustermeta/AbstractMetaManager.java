@@ -41,6 +41,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.client.MasterClient;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.ApplicationInfo;
 import org.apache.celeborn.common.meta.ApplicationMeta;
@@ -88,6 +89,10 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   public final Set<WorkerInfo> manuallyExcludedWorkers = ConcurrentHashMap.newKeySet();
   public final Set<WorkerInfo> shutdownWorkers = ConcurrentHashMap.newKeySet();
   public final Set<WorkerInfo> decommissionWorkers = ConcurrentHashMap.newKeySet();
+  // Last applied ReportWorkerDecommission request id per worker, so a delayed retry of a report
+  // for a drain that already ended (worker recommissioned) does not re-add the worker.
+  public final ConcurrentHashMap<WorkerInfo, String> decommissionReportIds =
+      JavaUtils.newConcurrentHashMap();
   public final Set<WorkerInfo> workerLostEvents = ConcurrentHashMap.newKeySet();
 
   protected RpcEnv rpcEnv;
@@ -293,6 +298,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
           shutdownWorkers.remove(workerInfo);
           workerEventInfos.remove(workerInfo);
           decommissionWorkers.remove(workerInfo);
+          decommissionReportIds.remove(workerInfo);
           updateAvailableWorkers(workerInfo);
         }
       }
@@ -354,8 +360,13 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     }
 
     WorkerEventInfo workerEventInfo = workerEventInfos.get(worker);
+    // The reply to this heartbeat carries the event, so mark it delivered. A Normal heartbeat
+    // completes Recommission only if the event was delivered before it: an earlier Normal
+    // heartbeat may predate the drain and must not consume the event.
+    boolean deliveredBefore = workerEventInfo != null && workerEventInfo.markDelivered();
     if (workerEventInfo != null
-        && WorkerStatusUtils.meetFinalState(workerEventInfo, workerStatus)) {
+        && WorkerStatusUtils.meetFinalState(workerEventInfo, workerStatus)
+        && (deliveredBefore || workerEventInfo.getEventType() != WorkerEventType.Recommission)) {
       // Under the lock that guards event updates and decommission reports, and only if the event
       // was not replaced meanwhile, so a re-issued event and its decommission report are kept.
       synchronized (workersMap) {
@@ -451,6 +462,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       excludedWorkers.remove(workerInfo);
       workerEventInfos.remove(workerInfo);
       decommissionWorkers.remove(workerInfo);
+      decommissionReportIds.remove(workerInfo);
       updateAvailableWorkers(workerInfo);
     }
   }
@@ -624,6 +636,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     excludedWorkers.clear();
     shutdownWorkers.clear();
     decommissionWorkers.clear();
+    decommissionReportIds.clear();
     manuallyExcludedWorkers.clear();
     workerLostEvents.clear();
     partitionTotalWritten.reset();
@@ -670,10 +683,22 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     }
   }
 
-  public void updateMetaByReportWorkerDecommission(List<WorkerInfo> workers) {
+  public void updateMetaByReportWorkerDecommission(List<WorkerInfo> workers, String requestId) {
+    // Retries of one report share its request id. Master-generated ids (no callId) are not
+    // tracked.
+    boolean trackable = requestId != null && MasterClient.decodeRequestId(requestId) != null;
     synchronized (this.workersMap) {
-      decommissionWorkers.addAll(workers);
-      availableWorkers.removeAll(workers);
+      for (WorkerInfo worker : workers) {
+        if (trackable && requestId.equals(decommissionReportIds.put(worker, requestId))) {
+          LOG.info(
+              "Ignore duplicate decommission report {} for worker {}",
+              requestId,
+              worker.toUniqueId());
+          continue;
+        }
+        decommissionWorkers.add(worker);
+        availableWorkers.remove(worker);
+      }
     }
   }
 

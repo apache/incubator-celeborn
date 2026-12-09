@@ -545,6 +545,8 @@ public class HeartbeatAggregatorSuiteJ {
     Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
 
     workerEvent(worker, WorkerEventType.Recommission);
+    sendHeartbeat(PbWorkerStatus.State.InDecommissionThenIdle, drainStart, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
     sendHeartbeat(PbWorkerStatus.State.Normal, drainStart + 5_000, newRequestId());
     metaSystem.getHeartbeatAggregator().flush();
     Assert.assertFalse(metaSystem.decommissionWorkers.contains(worker));

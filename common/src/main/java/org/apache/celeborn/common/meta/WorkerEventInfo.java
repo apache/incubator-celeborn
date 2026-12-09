@@ -26,10 +26,28 @@ public class WorkerEventInfo implements Serializable {
   private static final long serialVersionUID = 5681914909039445235L;
   private int eventTypeValue;
   private long eventStartTime;
+  // Whether a heartbeat reply has carried this event to the worker. Not part of equality.
+  private volatile boolean delivered;
 
   public WorkerEventInfo(int eventTypeValue, long eventStartTime) {
+    this(eventTypeValue, eventStartTime, false);
+  }
+
+  public WorkerEventInfo(int eventTypeValue, long eventStartTime, boolean delivered) {
     this.eventTypeValue = eventTypeValue;
     this.eventStartTime = eventStartTime;
+    this.delivered = delivered;
+  }
+
+  public boolean isDelivered() {
+    return delivered;
+  }
+
+  /** Marks the event delivered and returns whether it already was. */
+  public boolean markDelivered() {
+    boolean before = delivered;
+    delivered = true;
+    return before;
   }
 
   public boolean isSameEvent(int eventTypeValue) {
@@ -70,6 +88,7 @@ public class WorkerEventInfo implements Serializable {
     final StringBuilder sb = new StringBuilder("WorkerEventInfo{");
     sb.append("eventType=").append(getEventType());
     sb.append(", eventStartTime=").append(eventStartTime);
+    sb.append(", delivered=").append(delivered);
     sb.append('}');
     return sb.toString();
   }

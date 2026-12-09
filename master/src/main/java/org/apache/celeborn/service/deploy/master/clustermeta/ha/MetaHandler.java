@@ -288,7 +288,8 @@ public class MetaHandler {
               request.getReportWorkerDecommissionRequest().getWorkersList();
           List<WorkerInfo> decommissionWorkers =
               decommissionList.stream().map(MetaUtil::pbInfoToInfo).collect(Collectors.toList());
-          metaSystem.updateMetaByReportWorkerDecommission(decommissionWorkers);
+          metaSystem.updateMetaByReportWorkerDecommission(
+              decommissionWorkers, request.getRequestId());
           break;
 
         default:

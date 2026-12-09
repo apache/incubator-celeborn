@@ -553,7 +553,11 @@ public class HAMasterMetaManager extends AbstractMetaManager {
       ratisServer.submitRequest(
           ResourceRequest.newBuilder()
               .setCmdType(Type.ReportWorkerDecommission)
-              .setRequestId(MasterClient.genRequestId())
+              // Keep the worker's id so retries of one report are recognized when applied.
+              .setRequestId(
+                  MasterClient.decodeRequestId(requestId) != null
+                      ? requestId
+                      : MasterClient.genRequestId())
               .setReportWorkerDecommissionRequest(
                   ResourceProtos.ReportWorkerDecommissionRequest.newBuilder()
                       .addAllWorkers(addrs)
