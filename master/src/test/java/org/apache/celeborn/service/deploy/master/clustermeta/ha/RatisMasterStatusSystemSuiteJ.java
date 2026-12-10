@@ -2663,6 +2663,75 @@ public class RatisMasterStatusSystemSuiteJ {
   }
 
   @Test
+  public void testDecommissionReportDelayedPastRecommissionIsIgnored() throws InterruptedException {
+    AbstractMetaManager statusSystem = pickLeaderStatusSystem();
+    Assert.assertNotNull(statusSystem);
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        getNewReqeustId());
+    WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    List<WorkerInfo> workers = Collections.singletonList(worker1);
+    List<HAMasterMetaManager> systems = Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3);
+    statusSystem.handleWorkerEvent(
+        WorkerEventType.DecommissionThenIdle.getNumber(), workers, getNewReqeustId());
+    // The worker sends its report when the drain starts, but no attempt is applied until the
+    // drain has been recommissioned.
+    String reportId = getNewReqeustId();
+    heartbeatWorker1(statusSystem, PbWorkerStatus.State.Idle);
+    statusSystem.handleWorkerEvent(
+        WorkerEventType.Recommission.getNumber(), workers, getNewReqeustId());
+    deliverRecommissionToWorker1(statusSystem, systems, worker1);
+    heartbeatWorker1(statusSystem, PbWorkerStatus.State.Normal);
+    waitFor(
+        () ->
+            systems.stream()
+                .allMatch(
+                    system ->
+                        !system.workerEventInfos.containsKey(worker1)
+                            && system.availableWorkers.contains(worker1)),
+        "the recommission to complete on all masters");
+
+    // Raft applies in order, so once a later registration is applied everywhere, the late
+    // report has been too.
+    statusSystem.handleReportWorkerDecommission(workers, reportId);
+    statusSystem.handleRegisterWorker(
+        HOSTNAME2,
+        RPCPORT2,
+        PUSHPORT2,
+        FETCHPORT2,
+        REPLICATEPORT2,
+        INTERNALPORT2,
+        NETWORK_LOCATION2,
+        disks2,
+        userResourceConsumption2,
+        getNewReqeustId());
+    WorkerInfo worker2 = new WorkerInfo(HOSTNAME2, RPCPORT2, PUSHPORT2, FETCHPORT2, REPLICATEPORT2);
+    waitFor(
+        () ->
+            systems.stream()
+                .allMatch(system -> system.workersMap.containsKey(worker2.toUniqueId())),
+        "a later registration to apply on all masters");
+    for (HAMasterMetaManager system : systems) {
+      Assert.assertFalse(system.decommissionWorkers.contains(worker1));
+      Assert.assertTrue(system.availableWorkers.contains(worker1));
+    }
+
+    // A drain the worker starts after the recommission still counts.
+    statusSystem.handleReportWorkerDecommission(workers, getNewReqeustId());
+    waitFor(
+        () -> systems.stream().allMatch(system -> system.decommissionWorkers.contains(worker1)),
+        "a new drain's report to apply on all masters");
+  }
+
+  @Test
   public void testWorkerEventStartTimeIsReplicated() throws InterruptedException {
     AbstractMetaManager statusSystem = pickLeaderStatusSystem();
     Assert.assertNotNull(statusSystem);

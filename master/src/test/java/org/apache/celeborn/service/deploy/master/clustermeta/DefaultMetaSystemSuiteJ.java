@@ -1476,6 +1476,91 @@ public class DefaultMetaSystemSuiteJ {
     assertTrue(statusSystem.decommissionWorkers.contains(worker1));
   }
 
+  @Test
+  public void testDecommissionReportDelayedPastRecommissionIsIgnored() {
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        getNewReqeustId());
+    WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    List<WorkerInfo> workers = Collections.singletonList(worker1);
+    workerEvent(worker1, WorkerEventType.DecommissionThenIdle);
+    // The worker sends its report when the drain starts, but no attempt is applied until the
+    // drain has been recommissioned.
+    String reportId = getNewReqeustId();
+    long t = System.currentTimeMillis();
+    heartbeatWorker1(PbWorkerStatus.State.InDecommissionThenIdle, t);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t + 1_000);
+    workerEvent(worker1, WorkerEventType.Recommission);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t + 1_000);
+    heartbeatWorker1(PbWorkerStatus.State.Normal, t + 2_000);
+    assertFalse(statusSystem.decommissionWorkers.contains(worker1));
+
+    statusSystem.handleReportWorkerDecommission(workers, reportId);
+    assertFalse(statusSystem.decommissionWorkers.contains(worker1));
+    assertTrue(statusSystem.availableWorkers.contains(worker1));
+
+    // A drain the worker starts after the recommission still counts, with or without an event.
+    statusSystem.handleReportWorkerDecommission(workers, getNewReqeustId());
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+    assertFalse(statusSystem.availableWorkers.contains(worker1));
+  }
+
+  @Test
+  public void testDecommissionReportGuardsSurviveSnapshot() throws Exception {
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        getNewReqeustId());
+    WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    List<WorkerInfo> workers = Collections.singletonList(worker1);
+    workerEvent(worker1, WorkerEventType.DecommissionThenIdle);
+    String appliedReportId = getNewReqeustId();
+    statusSystem.handleReportWorkerDecommission(workers, appliedReportId);
+    // Another report of the same drain, never applied before the snapshot.
+    String delayedReportId = getNewReqeustId();
+    long t = System.currentTimeMillis();
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t);
+    workerEvent(worker1, WorkerEventType.Recommission);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t);
+    heartbeatWorker1(PbWorkerStatus.State.Normal, t + 1_000);
+    assertFalse(statusSystem.decommissionWorkers.contains(worker1));
+
+    SingleMasterMetaManager restored = new SingleMasterMetaManager(mockRpcEnv, conf);
+    File snapshot = Files.createTempFile("celeborn-meta", ".snapshot").toFile();
+    try {
+      statusSystem.writeMetaInfoToFile(snapshot);
+      restored.restoreMetaFromFile(snapshot);
+    } finally {
+      snapshot.delete();
+    }
+    assertEquals(
+        Collections.singletonMap(worker1, appliedReportId),
+        new HashMap<>(restored.decommissionReportIds));
+
+    for (AbstractMetaManager system : Arrays.asList(statusSystem, restored)) {
+      system.handleReportWorkerDecommission(workers, appliedReportId);
+      system.handleReportWorkerDecommission(workers, delayedReportId);
+      assertFalse(system.decommissionWorkers.contains(worker1));
+      system.handleReportWorkerDecommission(workers, getNewReqeustId());
+      assertTrue(system.decommissionWorkers.contains(worker1));
+    }
+  }
+
   /** Recommission event whose getEventType() parks the target thread once. */
   private static final class ParkingEventInfo extends WorkerEventInfo {
     final CountDownLatch parked = new CountDownLatch(1);

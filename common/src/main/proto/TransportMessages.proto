@@ -251,6 +251,7 @@ message PbMetaWorkerHeartbeatRequest {
   bool highWorkload = 10;
   PbWorkerStatus workerStatus = 11;
   optional int64 deliveredEventStartTime = 12;
+  optional int64 callId = 13;
 }
 
 message PbWorkerStatus {
@@ -794,6 +795,8 @@ message PbSnapshotMetaInfo {
   int64 applicationTotalCount = 20;
   map<string, int64> applicationFallbackCounts = 21;
   map<string, PbApplicationInfo> applicationInfos = 22;
+  map<string, string> decommissionReportIds = 23;
+  map<string, int64> recommissionCallIds = 24;
 }
 
 message PbOpenStream {

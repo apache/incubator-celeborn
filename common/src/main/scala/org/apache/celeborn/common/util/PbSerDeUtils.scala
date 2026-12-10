@@ -473,7 +473,9 @@ object PbSerDeUtils {
       workerEventInfos: ConcurrentHashMap[WorkerInfo, WorkerEventInfo],
       applicationMetas: ConcurrentHashMap[String, ApplicationMeta],
       applicationInfos: ConcurrentHashMap[String, ApplicationInfo],
-      decommissionWorkers: java.util.Set[WorkerInfo]): PbSnapshotMetaInfo = {
+      decommissionWorkers: java.util.Set[WorkerInfo],
+      decommissionReportIds: java.util.Map[WorkerInfo, String],
+      recommissionCallIds: java.util.Map[WorkerInfo, java.lang.Long]): PbSnapshotMetaInfo = {
     val builder = PbSnapshotMetaInfo.newBuilder()
       .setEstimatedPartitionSize(estimatedPartitionSize)
       .addAllRegisteredShuffle(registeredShuffle.asScala.flatMap { appIdAndShuffleId =>
@@ -502,6 +504,12 @@ object PbSerDeUtils {
       }.asJava)
       .addAllDecommissionWorkers(decommissionWorkers.asScala.map(
         toPbWorkerInfo(_, true, false)).asJava)
+      .putAllDecommissionReportIds(decommissionReportIds.asScala.map {
+        case (worker, requestId) => (worker.toUniqueId, requestId)
+      }.asJava)
+      .putAllRecommissionCallIds(recommissionCallIds.asScala.map {
+        case (worker, callId) => (worker.toUniqueId, callId)
+      }.asJava)
 
     val pbApplicationMetas = applicationMetas.asScala.map {
       case (appId, applicationMeta) => (appId, toPbApplicationMeta(applicationMeta))

@@ -294,7 +294,10 @@ public class MetaHandler {
           List<WorkerInfo> decommissionWorkers =
               decommissionList.stream().map(MetaUtil::pbInfoToInfo).collect(Collectors.toList());
           metaSystem.updateMetaByReportWorkerDecommission(
-              decommissionWorkers, request.getRequestId());
+              decommissionWorkers,
+              request.getRequestId(),
+              HAMasterMetaManager.callIdOf(
+                  request.getReportWorkerDecommissionRequest().getRequestId()));
           break;
 
         default:
@@ -349,7 +352,8 @@ public class MetaHandler {
         batched,
         workerHeartbeat.hasDeliveredEventStartTime()
             ? workerHeartbeat.getDeliveredEventStartTime()
-            : null);
+            : null,
+        workerHeartbeat.hasCallId() ? workerHeartbeat.getCallId() : null);
   }
 
   private void handleAppHeartbeat(PbMetaAppHeartbeatRequest appHeartbeat) {

@@ -168,6 +168,8 @@ message WorkerHeartbeatRequest {
   optional WorkerStatus workerStatus = 11;
   // Start time of the worker event carried by the reply to this batched heartbeat.
   optional int64 deliveredEventStartTime = 12;
+  // Worker's call id of this heartbeat, orders it against the worker's decommission reports.
+  optional int64 callId = 13;
 }
 
 message WorkerStatus {
@@ -203,6 +205,8 @@ message ReportWorkerUnavailableRequest {
 
 message ReportWorkerDecommissionRequest {
   repeated WorkerAddress workers = 1;
+  // The worker's request id, set only when it carries a call id.
+  string requestId = 2;
 }
 
 message RemoveWorkersUnavailableInfoRequest {

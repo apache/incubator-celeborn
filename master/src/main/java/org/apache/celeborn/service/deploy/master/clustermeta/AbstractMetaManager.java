@@ -93,6 +93,10 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   // for a drain that already ended (worker recommissioned) does not re-add the worker.
   public final ConcurrentHashMap<WorkerInfo, String> decommissionReportIds =
       JavaUtils.newConcurrentHashMap();
+  // Worker call id of the latest heartbeat whose reply carried a Recommission event. A report
+  // with a lower call id was sent before the worker recommissioned, so its drain is over.
+  public final ConcurrentHashMap<WorkerInfo, Long> recommissionCallIds =
+      JavaUtils.newConcurrentHashMap();
   public final Set<WorkerInfo> workerLostEvents = ConcurrentHashMap.newKeySet();
 
   protected RpcEnv rpcEnv;
@@ -299,6 +303,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
           workerEventInfos.remove(workerInfo);
           decommissionWorkers.remove(workerInfo);
           decommissionReportIds.remove(workerInfo);
+          recommissionCallIds.remove(workerInfo);
           updateAvailableWorkers(workerInfo);
         }
       }
@@ -357,6 +362,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
         workerStatus,
         highWorkload,
         false,
+        null,
         null);
   }
 
@@ -375,7 +381,8 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       WorkerStatus workerStatus,
       boolean highWorkload,
       boolean batched,
-      Long deliveredEventStartTime) {
+      Long deliveredEventStartTime,
+      Long callId) {
     WorkerInfo worker =
         new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort, -1, disks, null);
     AtomicLong availableSlots = new AtomicLong();
@@ -403,6 +410,15 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
                   && deliveredEventStartTime == workerEventInfo.getEventStartTime());
       deliveredBefore =
           replyCarriedEvent ? workerEventInfo.markDelivered() : workerEventInfo.isDelivered();
+      if (replyCarriedEvent
+          && callId != null
+          && workerEventInfo.getEventType() == WorkerEventType.Recommission) {
+        synchronized (workersMap) {
+          if (workersMap.containsKey(worker.toUniqueId())) {
+            recommissionCallIds.merge(worker, callId, Math::max);
+          }
+        }
+      }
     }
     if (workerEventInfo != null
         && WorkerStatusUtils.meetFinalState(workerEventInfo, workerStatus)
@@ -503,6 +519,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       workerEventInfos.remove(workerInfo);
       decommissionWorkers.remove(workerInfo);
       decommissionReportIds.remove(workerInfo);
+      recommissionCallIds.remove(workerInfo);
       updateAvailableWorkers(workerInfo);
     }
   }
@@ -535,7 +552,9 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
                 workerEventInfos,
                 applicationMetas,
                 applicationInfos,
-                decommissionWorkers)
+                decommissionWorkers,
+                decommissionReportIds,
+                recommissionCallIds)
             .toByteArray();
     Files.write(file.toPath(), snapshotBytes);
   }
@@ -627,6 +646,12 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
           snapshotMetaInfo.getDecommissionWorkersList().stream()
               .map(PbSerDeUtils::fromPbWorkerInfo)
               .collect(Collectors.toSet()));
+      snapshotMetaInfo
+          .getDecommissionReportIdsMap()
+          .forEach((key, value) -> decommissionReportIds.put(WorkerInfo.fromUniqueId(key), value));
+      snapshotMetaInfo
+          .getRecommissionCallIdsMap()
+          .forEach((key, value) -> recommissionCallIds.put(WorkerInfo.fromUniqueId(key), value));
 
       partitionTotalWritten.add(snapshotMetaInfo.getPartitionTotalWritten());
       partitionTotalFileCount.add(snapshotMetaInfo.getPartitionTotalFileCount());
@@ -677,6 +702,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     shutdownWorkers.clear();
     decommissionWorkers.clear();
     decommissionReportIds.clear();
+    recommissionCallIds.clear();
     manuallyExcludedWorkers.clear();
     workerLostEvents.clear();
     partitionTotalWritten.reset();
@@ -728,11 +754,31 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   }
 
   public void updateMetaByReportWorkerDecommission(List<WorkerInfo> workers, String requestId) {
+    updateMetaByReportWorkerDecommission(workers, requestId, callIdOf(requestId));
+  }
+
+  /**
+   * @param reportCallId the worker's call id of the report, or null if unknown. A report older than
+   *     the latest heartbeat that carried Recommission to the worker belongs to a drain the worker
+   *     already left, so it is ignored.
+   */
+  public void updateMetaByReportWorkerDecommission(
+      List<WorkerInfo> workers, String requestId, Long reportCallId) {
     // Retries of one report share its request id. Only ZERO_UUID (not decodable) is untracked,
     // fresh master-generated ids are tracked but never collide.
     boolean trackable = requestId != null && MasterClient.decodeRequestId(requestId) != null;
     synchronized (this.workersMap) {
       for (WorkerInfo worker : workers) {
+        Long recommissionCallId = recommissionCallIds.get(worker);
+        if (reportCallId != null
+            && recommissionCallId != null
+            && reportCallId < recommissionCallId) {
+          LOG.info(
+              "Ignore decommission report {} for worker {} sent before its recommission",
+              requestId,
+              worker.toUniqueId());
+          continue;
+        }
         if (trackable && requestId.equals(decommissionReportIds.put(worker, requestId))) {
           LOG.info(
               "Ignore duplicate decommission report {} for worker {}",
@@ -743,6 +789,19 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
         decommissionWorkers.add(worker);
         availableWorkers.remove(worker);
       }
+    }
+  }
+
+  /** The call id the worker encoded in a request id, or null if it carries none. */
+  public static Long callIdOf(String requestId) {
+    if (requestId == null) {
+      return null;
+    }
+    try {
+      Tuple2<String, Long> decoded = MasterClient.decodeRequestId(requestId);
+      return decoded == null ? null : decoded._2;
+    } catch (RuntimeException e) {
+      return null;
     }
   }
 
