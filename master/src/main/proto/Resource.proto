@@ -212,6 +212,9 @@ message RemoveWorkersUnavailableInfoRequest {
 message WorkerEventRequest {
   repeated WorkerAddress workerAddress = 1;
   WorkerEventType workerEventType = 2;
+  // Leader clock, so every replica stores the same event start time. Field 3 is requestId in
+  // PbWorkerEventRequest, which parses this entry on apply.
+  optional int64 eventStartTime = 4;
 }
 
 message WorkerAddress {

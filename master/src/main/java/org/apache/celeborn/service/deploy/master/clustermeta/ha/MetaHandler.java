@@ -266,8 +266,13 @@ public class MetaHandler {
           List<PbWorkerInfo> workerAddresses = request.getWorkerEventRequest().getWorkersList();
           List<WorkerInfo> workerInfoList =
               workerAddresses.stream().map(MetaUtil::pbInfoToInfo).collect(Collectors.toList());
+          // Entries from an older leader carry no start time.
           metaSystem.updateWorkerEventMeta(
-              request.getWorkerEventRequest().getWorkerEventType().getNumber(), workerInfoList);
+              request.getWorkerEventRequest().getWorkerEventType().getNumber(),
+              workerInfoList,
+              request.getWorkerEventRequest().hasEventStartTime()
+                  ? request.getWorkerEventRequest().getEventStartTime()
+                  : System.currentTimeMillis());
           break;
 
         case ApplicationMeta:

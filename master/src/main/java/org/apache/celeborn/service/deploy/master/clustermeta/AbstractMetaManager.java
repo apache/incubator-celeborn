@@ -703,7 +703,11 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   }
 
   public void updateWorkerEventMeta(int workerEventTypeValue, List<WorkerInfo> workerInfoList) {
-    long eventTime = System.currentTimeMillis();
+    updateWorkerEventMeta(workerEventTypeValue, workerInfoList, System.currentTimeMillis());
+  }
+
+  public void updateWorkerEventMeta(
+      int workerEventTypeValue, List<WorkerInfo> workerInfoList, long eventTime) {
     ResourceProtos.WorkerEventType eventType =
         ResourceProtos.WorkerEventType.forNumber(workerEventTypeValue);
     synchronized (this.workersMap) {

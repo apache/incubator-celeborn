@@ -2662,6 +2662,39 @@ public class RatisMasterStatusSystemSuiteJ {
     }
   }
 
+  @Test
+  public void testWorkerEventStartTimeIsReplicated() throws InterruptedException {
+    AbstractMetaManager statusSystem = pickLeaderStatusSystem();
+    Assert.assertNotNull(statusSystem);
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        getNewReqeustId());
+    WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    List<HAMasterMetaManager> systems = Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3);
+    statusSystem.handleWorkerEvent(
+        WorkerEventType.Recommission.getNumber(),
+        Collections.singletonList(worker1),
+        getNewReqeustId());
+    waitFor(
+        () -> systems.stream().allMatch(system -> system.workerEventInfos.get(worker1) != null),
+        "the worker event to apply on all masters");
+
+    // Each replica would otherwise stamp the event with its own apply time.
+    long leaderStartTime = statusSystem.workerEventInfos.get(worker1).getEventStartTime();
+    for (HAMasterMetaManager system : systems) {
+      Assert.assertEquals(
+          leaderStartTime, system.workerEventInfos.get(worker1).getEventStartTime());
+    }
+  }
+
   /**
    * Applies an Idle heartbeat whose reply carries Recommission. Waits for it on all masters, so the
    * aggregator does not coalesce it with the next heartbeat.

@@ -550,6 +550,7 @@ public class HAMasterMetaManager extends AbstractMetaManager {
                       .setWorkerEventType(
                           ResourceProtos.WorkerEventType.forNumber(workerEventTypeValue))
                       .addAllWorkerAddress(addrs)
+                      .setEventStartTime(System.currentTimeMillis())
                       .build())
               .build());
     } catch (CelebornRuntimeException e) {

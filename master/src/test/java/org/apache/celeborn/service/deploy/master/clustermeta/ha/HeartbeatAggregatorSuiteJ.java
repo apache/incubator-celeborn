@@ -40,6 +40,8 @@ import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.protocol.PbWorkerStatus;
 import org.apache.celeborn.common.protocol.WorkerEventType;
 import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
+import org.apache.celeborn.service.deploy.master.clustermeta.MetaUtil;
+import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos;
 
 public class HeartbeatAggregatorSuiteJ {
   private HARaftServer ratisServer;
@@ -594,6 +596,39 @@ public class HeartbeatAggregatorSuiteJ {
 
     sendHeartbeat(PbWorkerStatus.State.Idle, t + 2_000, newRequestId());
     metaSystem.recordEventDelivery(worker, eventStartTime);
+    metaSystem.getHeartbeatAggregator().flush();
+    sendHeartbeat(PbWorkerStatus.State.Normal, t + 3_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertNull(metaSystem.workerEventInfos.get(worker));
+    Assert.assertFalse(metaSystem.decommissionWorkers.contains(worker));
+  }
+
+  // The leader stamps replies with the event start time from its own clock. A replica applying the
+  // replicated WorkerEvent must store that time, not its own, or the stamp never matches.
+  @Test
+  public void testReplicatedEventStartTimeMatchesLeaderStamp() throws Exception {
+    restartWithManualFlush();
+    WorkerInfo worker = registerWorker();
+    long t = System.currentTimeMillis();
+    drainWorker(worker, t);
+    long leaderEventStartTime = t - 60_000;
+
+    ratisServer.submitRequest(
+        ResourceProtos.ResourceRequest.newBuilder()
+            .setCmdType(ResourceProtos.Type.WorkerEvent)
+            .setRequestId(newRequestId())
+            .setWorkerEventRequest(
+                ResourceProtos.WorkerEventRequest.newBuilder()
+                    .setWorkerEventType(ResourceProtos.WorkerEventType.Recommission)
+                    .addWorkerAddress(MetaUtil.infoToAddr(worker))
+                    .setEventStartTime(leaderEventStartTime)
+                    .build())
+            .build());
+    Assert.assertEquals(
+        leaderEventStartTime, metaSystem.workerEventInfos.get(worker).getEventStartTime());
+
+    sendHeartbeat(PbWorkerStatus.State.Idle, t + 2_000, newRequestId());
+    metaSystem.recordEventDelivery(worker, leaderEventStartTime);
     metaSystem.getHeartbeatAggregator().flush();
     sendHeartbeat(PbWorkerStatus.State.Normal, t + 3_000, newRequestId());
     metaSystem.getHeartbeatAggregator().flush();
