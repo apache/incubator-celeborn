@@ -173,7 +173,7 @@ public class MetaHandler {
               workerHeartbeats.size(),
               appHeartbeats.size());
           for (PbMetaWorkerHeartbeatRequest workerHeartbeat : workerHeartbeats) {
-            handleWorkerHeartbeat(workerHeartbeat);
+            handleWorkerHeartbeat(workerHeartbeat, true);
           }
           for (PbMetaAppHeartbeatRequest appHeartbeat : appHeartbeats) {
             handleAppHeartbeat(appHeartbeat);
@@ -209,7 +209,7 @@ public class MetaHandler {
           break;
 
         case WorkerHeartbeat:
-          handleWorkerHeartbeat(request.getWorkerHeartbeatRequest());
+          handleWorkerHeartbeat(request.getWorkerHeartbeatRequest(), false);
           break;
 
         case RegisterWorker:
@@ -307,7 +307,8 @@ public class MetaHandler {
     return responseBuilder.build();
   }
 
-  private void handleWorkerHeartbeat(PbMetaWorkerHeartbeatRequest workerHeartbeat) {
+  private void handleWorkerHeartbeat(
+      PbMetaWorkerHeartbeatRequest workerHeartbeat, boolean batched) {
     String host = workerHeartbeat.getHost();
     int rpcPort = workerHeartbeat.getRpcPort();
     int pushPort = workerHeartbeat.getPushPort();
@@ -339,7 +340,11 @@ public class MetaHandler {
         diskInfos,
         workerHeartbeat.getTime(),
         workerStatus,
-        highWorkload);
+        highWorkload,
+        batched,
+        workerHeartbeat.hasDeliveredEventStartTime()
+            ? workerHeartbeat.getDeliveredEventStartTime()
+            : null);
   }
 
   private void handleAppHeartbeat(PbMetaAppHeartbeatRequest appHeartbeat) {

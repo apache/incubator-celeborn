@@ -166,6 +166,8 @@ message WorkerHeartbeatRequest {
   map<string, int64> estimatedAppDiskUsage = 9; // deprecated
   bool highWorkload = 10;
   optional WorkerStatus workerStatus = 11;
+  // Start time of the worker event carried by the reply to this batched heartbeat.
+  optional int64 deliveredEventStartTime = 12;
 }
 
 message WorkerStatus {

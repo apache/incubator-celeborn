@@ -333,6 +333,9 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     }
   }
 
+  /** Records that the reply to the worker's latest heartbeat carries the given event. */
+  public void recordEventDelivery(WorkerInfo worker, long eventStartTime) {}
+
   public void updateWorkerHeartbeatMeta(
       String host,
       int rpcPort,
@@ -343,6 +346,36 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       long time,
       WorkerStatus workerStatus,
       boolean highWorkload) {
+    updateWorkerHeartbeatMeta(
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        disks,
+        time,
+        workerStatus,
+        highWorkload,
+        false,
+        null);
+  }
+
+  /**
+   * A batched heartbeat is applied after its reply was sent, so it marks the event delivered only
+   * if the leader stamped that reply with the event's start time.
+   */
+  public void updateWorkerHeartbeatMeta(
+      String host,
+      int rpcPort,
+      int pushPort,
+      int fetchPort,
+      int replicatePort,
+      Map<String, DiskInfo> disks,
+      long time,
+      WorkerStatus workerStatus,
+      boolean highWorkload,
+      boolean batched,
+      Long deliveredEventStartTime) {
     WorkerInfo worker =
         new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort, -1, disks, null);
     AtomicLong availableSlots = new AtomicLong();
@@ -360,10 +393,17 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     }
 
     WorkerEventInfo workerEventInfo = workerEventInfos.get(worker);
-    // The reply to this heartbeat carries the event, so mark it delivered. A Normal heartbeat
-    // completes Recommission only if the event was delivered before it: an earlier Normal
-    // heartbeat may predate the drain and must not consume the event.
-    boolean deliveredBefore = workerEventInfo != null && workerEventInfo.markDelivered();
+    // A Normal heartbeat completes Recommission only if the event was delivered before it: an
+    // earlier Normal heartbeat may predate the drain and must not consume the event.
+    boolean deliveredBefore = false;
+    if (workerEventInfo != null) {
+      boolean replyCarriedEvent =
+          !batched
+              || (deliveredEventStartTime != null
+                  && deliveredEventStartTime == workerEventInfo.getEventStartTime());
+      deliveredBefore =
+          replyCarriedEvent ? workerEventInfo.markDelivered() : workerEventInfo.isDelivered();
+    }
     if (workerEventInfo != null
         && WorkerStatusUtils.meetFinalState(workerEventInfo, workerStatus)
         && (deliveredBefore || workerEventInfo.getEventType() != WorkerEventType.Recommission)) {
@@ -684,8 +724,8 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   }
 
   public void updateMetaByReportWorkerDecommission(List<WorkerInfo> workers, String requestId) {
-    // Retries of one report share its request id. Master-generated ids (no callId) are not
-    // tracked.
+    // Retries of one report share its request id. Only ZERO_UUID (not decodable) is untracked,
+    // fresh master-generated ids are tracked but never collide.
     boolean trackable = requestId != null && MasterClient.decodeRequestId(requestId) != null;
     synchronized (this.workersMap) {
       for (WorkerInfo worker : workers) {

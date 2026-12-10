@@ -250,6 +250,7 @@ message PbMetaWorkerHeartbeatRequest {
   map<string, int64> estimatedAppDiskUsage = 9; // deprecated
   bool highWorkload = 10;
   PbWorkerStatus workerStatus = 11;
+  optional int64 deliveredEventStartTime = 12;
 }
 
 message PbWorkerStatus {

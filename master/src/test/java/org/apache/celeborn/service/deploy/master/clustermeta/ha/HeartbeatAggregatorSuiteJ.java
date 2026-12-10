@@ -546,10 +546,76 @@ public class HeartbeatAggregatorSuiteJ {
 
     workerEvent(worker, WorkerEventType.Recommission);
     sendHeartbeat(PbWorkerStatus.State.InDecommissionThenIdle, drainStart, newRequestId());
+    replyWithPendingEvent(worker);
     metaSystem.getHeartbeatAggregator().flush();
     sendHeartbeat(PbWorkerStatus.State.Normal, drainStart + 5_000, newRequestId());
     metaSystem.getHeartbeatAggregator().flush();
     Assert.assertFalse(metaSystem.decommissionWorkers.contains(worker));
+  }
+
+  // A heartbeat queued before Recommission is applied after it, but its reply did not carry the
+  // event, so a late pre-drain Normal must not complete the Recommission.
+  @Test
+  public void testBatchedHeartbeatQueuedBeforeRecommissionDoesNotMarkDelivery() throws Exception {
+    restartWithManualFlush();
+    WorkerInfo worker = registerWorker();
+    long t = System.currentTimeMillis();
+    drainWorker(worker, t);
+
+    sendHeartbeat(PbWorkerStatus.State.Idle, t + 2_000, newRequestId());
+    workerEvent(worker, WorkerEventType.Recommission);
+    metaSystem.getHeartbeatAggregator().flush();
+    sendHeartbeat(PbWorkerStatus.State.Normal, t - 10_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+
+    Assert.assertEquals(
+        WorkerEventType.Recommission, metaSystem.workerEventInfos.get(worker).getEventType());
+    Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
+    Assert.assertFalse(metaSystem.availableWorkers.contains(worker));
+  }
+
+  @Test
+  public void testStampedBatchedHeartbeatMarksMatchingRecommissionDelivered() throws Exception {
+    restartWithManualFlush();
+    WorkerInfo worker = registerWorker();
+    long t = System.currentTimeMillis();
+    drainWorker(worker, t);
+    workerEvent(worker, WorkerEventType.Recommission);
+    long eventStartTime = metaSystem.workerEventInfos.get(worker).getEventStartTime();
+
+    // A stamp for another event (for example one replaced before the flush) is not a delivery.
+    sendHeartbeat(PbWorkerStatus.State.Idle, t + 2_000, newRequestId());
+    metaSystem.recordEventDelivery(worker, eventStartTime - 1);
+    metaSystem.getHeartbeatAggregator().flush();
+    sendHeartbeat(PbWorkerStatus.State.Normal, t + 3_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertNotNull(metaSystem.workerEventInfos.get(worker));
+    Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
+
+    sendHeartbeat(PbWorkerStatus.State.Idle, t + 2_000, newRequestId());
+    metaSystem.recordEventDelivery(worker, eventStartTime);
+    metaSystem.getHeartbeatAggregator().flush();
+    sendHeartbeat(PbWorkerStatus.State.Normal, t + 3_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertNull(metaSystem.workerEventInfos.get(worker));
+    Assert.assertFalse(metaSystem.decommissionWorkers.contains(worker));
+  }
+
+  private void drainWorker(WorkerInfo worker, long t) {
+    workerEvent(worker, WorkerEventType.DecommissionThenIdle);
+    metaSystem.handleReportWorkerDecommission(Collections.singletonList(worker), newRequestId());
+    sendHeartbeat(PbWorkerStatus.State.InDecommissionThenIdle, t + 1_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    sendHeartbeat(PbWorkerStatus.State.Idle, t + 2_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
+    Assert.assertNull(metaSystem.workerEventInfos.get(worker));
+  }
+
+  // What Master does when its heartbeat reply carries the pending event.
+  private void replyWithPendingEvent(WorkerInfo worker) {
+    metaSystem.recordEventDelivery(
+        worker, metaSystem.workerEventInfos.get(worker).getEventStartTime());
   }
 
   // Second decommission cycle: the recommission Normal heartbeat is still buffered when the admin

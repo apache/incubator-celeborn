@@ -844,6 +844,7 @@ private[celeborn] class Master(
         expiredShuffleKeys,
         registered))
     } else {
+      statusSystem.recordEventDelivery(targetWorker, workerEventInfo.getEventStartTime)
       context.reply(HeartbeatFromWorkerResponse(
         expiredShuffleKeys,
         registered,

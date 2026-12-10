@@ -81,6 +81,19 @@ public class HeartbeatAggregator {
     }
   }
 
+  // A heartbeat already flushed is applied without a stamp, so a later reply records delivery.
+  public void stampDeliveredEvent(String workerKey, long eventStartTime) {
+    pendingLock.lock();
+    try {
+      workerHeartbeats.computeIfPresent(
+          workerKey,
+          (key, heartbeat) ->
+              heartbeat.toBuilder().setDeliveredEventStartTime(eventStartTime).build());
+    } finally {
+      pendingLock.unlock();
+    }
+  }
+
   public void offerAppHeartbeat(ResourceProtos.AppHeartbeatRequest heartbeat) {
     pendingLock.lock();
     try {

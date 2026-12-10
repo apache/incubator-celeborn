@@ -456,6 +456,20 @@ public class HAMasterMetaManager extends AbstractMetaManager {
   }
 
   @Override
+  public void recordEventDelivery(WorkerInfo worker, long eventStartTime) {
+    if (heartbeatAggregator != null) {
+      heartbeatAggregator.stampDeliveredEvent(
+          HeartbeatAggregator.workerKey(
+              worker.host(),
+              worker.rpcPort(),
+              worker.pushPort(),
+              worker.fetchPort(),
+              worker.replicatePort()),
+          eventStartTime);
+    }
+  }
+
+  @Override
   public void handleRegisterWorker(
       String host,
       int rpcPort,
