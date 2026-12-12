@@ -26,28 +26,71 @@ public class WorkerEventInfo implements Serializable {
   private static final long serialVersionUID = 5681914909039445235L;
   private int eventTypeValue;
   private long eventStartTime;
-  // Whether a heartbeat reply has carried this event to the worker. Not part of equality.
-  private volatile boolean delivered;
+  // Whether every replica stores the same start time (taken from the replicated request). A
+  // legacy HA entry carries none, so each replica used its own clock.
+  private final boolean sharedStartTime;
+  // Delivery state is not part of equality.
+  // Whether a heartbeat reply has carried this event to the worker.
+  private boolean delivered;
+  // Highest worker call id whose reply carried this event, or null if none was known.
+  private Long deliveryCallId;
 
   public WorkerEventInfo(int eventTypeValue, long eventStartTime) {
-    this(eventTypeValue, eventStartTime, false);
+    this(eventTypeValue, eventStartTime, true, false, null);
   }
 
   public WorkerEventInfo(int eventTypeValue, long eventStartTime, boolean delivered) {
-    this.eventTypeValue = eventTypeValue;
-    this.eventStartTime = eventStartTime;
-    this.delivered = delivered;
+    this(eventTypeValue, eventStartTime, true, delivered, null);
   }
 
-  public boolean isDelivered() {
+  public WorkerEventInfo(
+      int eventTypeValue,
+      long eventStartTime,
+      boolean sharedStartTime,
+      boolean delivered,
+      Long deliveryCallId) {
+    this.eventTypeValue = eventTypeValue;
+    this.eventStartTime = eventStartTime;
+    this.sharedStartTime = sharedStartTime;
+    this.delivered = delivered;
+    this.deliveryCallId = deliveryCallId;
+  }
+
+  public boolean hasSharedStartTime() {
+    return sharedStartTime;
+  }
+
+  public synchronized boolean isDelivered() {
     return delivered;
   }
 
-  /** Marks the event delivered and returns whether it already was. */
-  public boolean markDelivered() {
-    boolean before = delivered;
+  public synchronized Long getDeliveryCallId() {
+    return deliveryCallId;
+  }
+
+  /**
+   * Whether a heartbeat with this worker call id was sent after a reply carried the event, as far
+   * as call ids tell. A heartbeat with an id at or below a delivering call may predate delivery.
+   */
+  public synchronized boolean deliveredBefore(Long callId) {
+    return delivered && (callId == null || deliveryCallId == null || callId > deliveryCallId);
+  }
+
+  /** Records that the reply to the worker call (null if unknown) carried this event. */
+  public synchronized void markDelivered(Long callId) {
     delivered = true;
-    return before;
+    if (callId != null && (deliveryCallId == null || callId > deliveryCallId)) {
+      deliveryCallId = callId;
+    }
+  }
+
+  /**
+   * Whether a heartbeat stamp names this event. Without a shared start time the replicas cannot
+   * agree on one, so the type alone is compared, which every replica sees the same.
+   */
+  public boolean matchesStamp(int stampEventTypeValue, long stampEventStartTime) {
+    return eventTypeValue == stampEventTypeValue
+        && (!sharedStartTime || eventStartTime == stampEventStartTime);
   }
 
   public boolean isSameEvent(int eventTypeValue) {
@@ -84,11 +127,13 @@ public class WorkerEventInfo implements Serializable {
   }
 
   @Override
-  public String toString() {
+  public synchronized String toString() {
     final StringBuilder sb = new StringBuilder("WorkerEventInfo{");
     sb.append("eventType=").append(getEventType());
     sb.append(", eventStartTime=").append(eventStartTime);
+    sb.append(", sharedStartTime=").append(sharedStartTime);
     sb.append(", delivered=").append(delivered);
+    sb.append(", deliveryCallId=").append(deliveryCallId);
     sb.append('}');
     return sb.toString();
   }

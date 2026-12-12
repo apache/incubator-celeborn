@@ -51,6 +51,7 @@ import org.apache.celeborn.common.rpc.RpcEnv;
 import org.apache.celeborn.common.util.JavaUtils;
 import org.apache.celeborn.common.util.Utils;
 import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
+import org.apache.celeborn.service.deploy.master.clustermeta.MetaUtil;
 import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos;
 
 public class MasterStateMachineSuiteJ extends RatisBaseSuiteJ {
@@ -724,5 +725,119 @@ public class MasterStateMachineSuiteJ extends RatisBaseSuiteJ {
     Assert.assertEquals(1, parsed.getBatchHeartbeatRequest().getAppHeartbeatsCount());
     Assert.assertEquals(
         heartbeatTime, parsed.getBatchHeartbeatRequest().getWorkerHeartbeats(0).getTime());
+  }
+
+  // An older leader replicates WorkerEvent without eventStartTime, so each replica takes its own
+  // clock. Replicas must still agree on whether the leader's stamped heartbeat delivered it.
+  @Test
+  public void testLegacyWorkerEventReplayKeepsReplicasConsistent() throws Exception {
+    CelebornConf conf = new CelebornConf();
+    HAMasterMetaManager leader = new HAMasterMetaManager(null, conf);
+    HAMasterMetaManager follower = new HAMasterMetaManager(null, conf);
+    MetaHandler leaderHandler = new MetaHandler(leader);
+    MetaHandler followerHandler = new MetaHandler(follower);
+    WorkerInfo worker = new WorkerInfo("host1", 1, 2, 3, 4);
+    String clientId = UUID.randomUUID().toString();
+
+    ResourceProtos.ResourceRequest register =
+        ResourceProtos.ResourceRequest.newBuilder()
+            .setCmdType(ResourceProtos.Type.RegisterWorker)
+            .setRequestId(MasterClient.encodeRequestId(clientId, 1))
+            .setRegisterWorkerRequest(
+                ResourceProtos.RegisterWorkerRequest.newBuilder()
+                    .setHost("host1")
+                    .setRpcPort(1)
+                    .setPushPort(2)
+                    .setFetchPort(3)
+                    .setReplicatePort(4)
+                    .setInternalPort(5)
+                    .build())
+            .build();
+    String reportId = MasterClient.encodeRequestId(clientId, 2);
+    ResourceProtos.ResourceRequest report =
+        ResourceProtos.ResourceRequest.newBuilder()
+            .setCmdType(ResourceProtos.Type.ReportWorkerDecommission)
+            .setRequestId(reportId)
+            .setReportWorkerDecommissionRequest(
+                ResourceProtos.ReportWorkerDecommissionRequest.newBuilder()
+                    .addWorkers(MetaUtil.infoToAddr(worker))
+                    .setRequestId(reportId)
+                    .build())
+            .build();
+    ResourceProtos.ResourceRequest legacyRecommission =
+        ResourceProtos.ResourceRequest.newBuilder()
+            .setCmdType(ResourceProtos.Type.WorkerEvent)
+            .setRequestId(UUID.randomUUID().toString())
+            .setWorkerEventRequest(
+                ResourceProtos.WorkerEventRequest.newBuilder()
+                    .setWorkerEventType(ResourceProtos.WorkerEventType.Recommission)
+                    .addWorkerAddress(MetaUtil.infoToAddr(worker))
+                    .build())
+            .build();
+    for (MetaHandler handler : Arrays.asList(leaderHandler, followerHandler)) {
+      apply(handler, register);
+      apply(handler, report);
+    }
+    apply(leaderHandler, legacyRecommission);
+    long leaderStartTime = leader.workerEventInfos.get(worker).getEventStartTime();
+    while (System.currentTimeMillis() <= leaderStartTime) {
+      Thread.sleep(1);
+    }
+    apply(followerHandler, legacyRecommission);
+    Assert.assertNotEquals(
+        leaderStartTime, follower.workerEventInfos.get(worker).getEventStartTime());
+
+    // The leader stamps both replies with its own copy of the event.
+    for (ResourceProtos.ResourceRequest heartbeat :
+        Arrays.asList(
+            stampedBatchHeartbeat(
+                ResourceProtos.WorkerStatus.State.Idle, 10, leaderStartTime, clientId),
+            stampedBatchHeartbeat(
+                ResourceProtos.WorkerStatus.State.Normal, 11, leaderStartTime, clientId))) {
+      apply(leaderHandler, heartbeat);
+      apply(followerHandler, heartbeat);
+    }
+
+    for (HAMasterMetaManager replica : Arrays.asList(leader, follower)) {
+      Assert.assertNull(replica.workerEventInfos.get(worker));
+      Assert.assertFalse(replica.decommissionWorkers.contains(worker));
+    }
+  }
+
+  private static void apply(MetaHandler handler, ResourceProtos.ResourceRequest request)
+      throws InvalidProtocolBufferException {
+    PbMetaRequestResponse response =
+        handler.handleWriteRequest(PbMetaRequest.parseFrom(request.toByteString()));
+    Assert.assertTrue(response.getSuccess());
+  }
+
+  private static ResourceProtos.ResourceRequest stampedBatchHeartbeat(
+      ResourceProtos.WorkerStatus.State state, long callId, long eventStartTime, String clientId) {
+    return ResourceProtos.ResourceRequest.newBuilder()
+        .setCmdType(ResourceProtos.Type.BatchHeartbeat)
+        .setRequestId(UUID.randomUUID().toString())
+        .setBatchHeartbeatRequest(
+            ResourceProtos.BatchHeartbeatRequest.newBuilder()
+                .addWorkerHeartbeats(
+                    ResourceProtos.WorkerHeartbeatRequest.newBuilder()
+                        .setHost("host1")
+                        .setRpcPort(1)
+                        .setPushPort(2)
+                        .setFetchPort(3)
+                        .setReplicatePort(4)
+                        .setTime(System.currentTimeMillis())
+                        .setWorkerStatus(
+                            ResourceProtos.WorkerStatus.newBuilder()
+                                .setState(state)
+                                .setStateStartTime(System.currentTimeMillis())
+                                .build())
+                        .setCallId(callId)
+                        .setDeliveredEventStartTime(eventStartTime)
+                        .setDeliveredEventType(
+                            ResourceProtos.WorkerEventType.Recommission.getNumber())
+                        .setDeliveredCallId(callId)
+                        .build())
+                .build())
+        .build();
   }
 }

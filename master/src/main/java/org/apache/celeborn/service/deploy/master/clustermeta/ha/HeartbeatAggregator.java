@@ -68,30 +68,44 @@ public class HeartbeatAggregator {
   public void offerWorkerHeartbeat(ResourceProtos.WorkerHeartbeatRequest heartbeat) {
     pendingLock.lock();
     try {
-      workerHeartbeats.put(
+      workerHeartbeats.merge(
           workerKey(
               heartbeat.getHost(),
               heartbeat.getRpcPort(),
               heartbeat.getPushPort(),
               heartbeat.getFetchPort(),
               heartbeat.getReplicatePort()),
-          heartbeat);
+          heartbeat,
+          HeartbeatAggregator::mergeWorkerHeartbeat);
     } finally {
       pendingLock.unlock();
     }
   }
 
-  // A heartbeat already flushed is applied without a stamp, so a later reply records delivery.
-  public void stampDeliveredEvent(String workerKey, long eventStartTime) {
-    pendingLock.lock();
-    try {
-      workerHeartbeats.computeIfPresent(
-          workerKey,
-          (key, heartbeat) ->
-              heartbeat.toBuilder().setDeliveredEventStartTime(eventStartTime).build());
-    } finally {
-      pendingLock.unlock();
+  /**
+   * The latest heartbeat replaces the pending one, but keeps the pending one's delivery stamp
+   * unless it carries a different event: that delivery came from an earlier call, which the latest
+   * heartbeat may confirm.
+   */
+  @VisibleForTesting
+  static ResourceProtos.WorkerHeartbeatRequest mergeWorkerHeartbeat(
+      ResourceProtos.WorkerHeartbeatRequest pending, ResourceProtos.WorkerHeartbeatRequest latest) {
+    if (!pending.hasDeliveredEventStartTime()
+        || (latest.hasDeliveredEventStartTime()
+            && (latest.getDeliveredEventStartTime() != pending.getDeliveredEventStartTime()
+                || latest.getDeliveredEventType() != pending.getDeliveredEventType()))) {
+      return latest;
     }
+    ResourceProtos.WorkerHeartbeatRequest.Builder merged =
+        latest
+            .toBuilder()
+            .setDeliveredEventStartTime(pending.getDeliveredEventStartTime())
+            .setDeliveredEventType(pending.getDeliveredEventType())
+            .clearDeliveredCallId();
+    if (pending.hasDeliveredCallId()) {
+      merged.setDeliveredCallId(pending.getDeliveredCallId());
+    }
+    return merged.build();
   }
 
   public void offerAppHeartbeat(ResourceProtos.AppHeartbeatRequest heartbeat) {

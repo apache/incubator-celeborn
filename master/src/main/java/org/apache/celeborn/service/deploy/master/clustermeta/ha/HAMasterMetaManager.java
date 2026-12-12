@@ -30,6 +30,7 @@ import org.apache.celeborn.common.exception.CelebornRuntimeException;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.ApplicationMeta;
 import org.apache.celeborn.common.meta.DiskInfo;
+import org.apache.celeborn.common.meta.WorkerEventInfo;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.network.CelebornRackResolver;
@@ -410,7 +411,7 @@ public class HAMasterMetaManager extends AbstractMetaManager {
   }
 
   @Override
-  public void handleWorkerHeartbeat(
+  public WorkerEventInfo handleWorkerHeartbeat(
       String host,
       int rpcPort,
       int pushPort,
@@ -437,13 +438,25 @@ public class HAMasterMetaManager extends AbstractMetaManager {
     if (callId != null) {
       heartbeatBuilder.setCallId(callId);
     }
-    ResourceProtos.WorkerHeartbeatRequest workerHeartbeatRequest = heartbeatBuilder.build();
+    WorkerInfo worker = new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort);
     if (heartbeatAggregator != null) {
-      heartbeatAggregator.offerWorkerHeartbeat(workerHeartbeatRequest);
+      // The heartbeat is applied after the reply, so pick the reply's event now and queue the
+      // heartbeat stamped with it, in one step, so a flush cannot separate them.
+      WorkerEventInfo replyEvent = workerEventInfos.get(worker);
+      if (replyEvent != null) {
+        heartbeatBuilder
+            .setDeliveredEventStartTime(replyEvent.getEventStartTime())
+            .setDeliveredEventType(replyEvent.getEventType().getNumber());
+        if (callId != null) {
+          heartbeatBuilder.setDeliveredCallId(callId);
+        }
+      }
+      heartbeatAggregator.offerWorkerHeartbeat(heartbeatBuilder.build());
       updateWorkerResourceConsumptions(
           host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
-      return;
+      return replyEvent;
     }
+    ResourceProtos.WorkerHeartbeatRequest workerHeartbeatRequest = heartbeatBuilder.build();
     try {
       ratisServer.submitRequest(
           ResourceRequest.newBuilder()
@@ -453,23 +466,10 @@ public class HAMasterMetaManager extends AbstractMetaManager {
               .build());
       updateWorkerResourceConsumptions(
           host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
+      return workerEventInfos.get(worker);
     } catch (CelebornRuntimeException e) {
       LOG.error("Handle worker heartbeat for {} failed!", host, e);
       throw e;
-    }
-  }
-
-  @Override
-  public void recordEventDelivery(WorkerInfo worker, long eventStartTime) {
-    if (heartbeatAggregator != null) {
-      heartbeatAggregator.stampDeliveredEvent(
-          HeartbeatAggregator.workerKey(
-              worker.host(),
-              worker.rpcPort(),
-              worker.pushPort(),
-              worker.fetchPort(),
-              worker.replicatePort()),
-          eventStartTime);
     }
   }
 

@@ -252,6 +252,8 @@ message PbMetaWorkerHeartbeatRequest {
   PbWorkerStatus workerStatus = 11;
   optional int64 deliveredEventStartTime = 12;
   optional int64 callId = 13;
+  optional int32 deliveredEventType = 14;
+  optional int64 deliveredCallId = 15;
 }
 
 message PbWorkerStatus {
@@ -280,6 +282,9 @@ message PbWorkerEventInfo {
   WorkerEventType workerEventType = 1;
   int64 eventStartTime = 2;
   bool delivered = 3;
+  optional int64 deliveryCallId = 4;
+  // False for events from older masters, whose start time each replica took from its own clock.
+  bool sharedStartTime = 5;
 }
 
 message PbWorkerEventRequest {
@@ -797,6 +802,7 @@ message PbSnapshotMetaInfo {
   map<string, PbApplicationInfo> applicationInfos = 22;
   map<string, string> decommissionReportIds = 23;
   map<string, int64> recommissionCallIds = 24;
+  map<string, int64> decommissionReportCallIds = 25;
 }
 
 message PbOpenStream {

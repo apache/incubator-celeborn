@@ -30,6 +30,7 @@ import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.ApplicationMeta;
 import org.apache.celeborn.common.meta.DiskInfo;
+import org.apache.celeborn.common.meta.WorkerEventInfo;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.protocol.*;
@@ -266,13 +267,16 @@ public class MetaHandler {
           List<PbWorkerInfo> workerAddresses = request.getWorkerEventRequest().getWorkersList();
           List<WorkerInfo> workerInfoList =
               workerAddresses.stream().map(MetaUtil::pbInfoToInfo).collect(Collectors.toList());
-          // Entries from an older leader carry no start time.
+          // Entries from an older leader carry no start time, so each replica uses its own clock
+          // and the event is matched by type alone.
+          boolean sharedStartTime = request.getWorkerEventRequest().hasEventStartTime();
           metaSystem.updateWorkerEventMeta(
               request.getWorkerEventRequest().getWorkerEventType().getNumber(),
               workerInfoList,
-              request.getWorkerEventRequest().hasEventStartTime()
+              sharedStartTime
                   ? request.getWorkerEventRequest().getEventStartTime()
-                  : System.currentTimeMillis());
+                  : System.currentTimeMillis(),
+              sharedStartTime);
           break;
 
         case ApplicationMeta:
@@ -350,9 +354,12 @@ public class MetaHandler {
         workerStatus,
         highWorkload,
         batched,
-        workerHeartbeat.hasDeliveredEventStartTime()
-            ? workerHeartbeat.getDeliveredEventStartTime()
+        workerHeartbeat.hasDeliveredEventStartTime() && workerHeartbeat.hasDeliveredEventType()
+            ? new WorkerEventInfo(
+                workerHeartbeat.getDeliveredEventType(),
+                workerHeartbeat.getDeliveredEventStartTime())
             : null,
+        workerHeartbeat.hasDeliveredCallId() ? workerHeartbeat.getDeliveredCallId() : null,
         workerHeartbeat.hasCallId() ? workerHeartbeat.getCallId() : null);
   }
 

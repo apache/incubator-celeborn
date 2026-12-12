@@ -595,9 +595,15 @@ class PbSerDeUtilsTest extends CelebornFunSuite {
     assert(restoredWorkerEventInfo.equals(workerEventInfo))
     assert(!restoredWorkerEventInfo.isDelivered)
 
-    val delivered = new WorkerEventInfo(1, System.currentTimeMillis(), true)
-    assert(
-      PbSerDeUtils.fromPbWorkerEventInfo(PbSerDeUtils.toPbWorkerEventInfo(delivered)).isDelivered)
+    assert(restoredWorkerEventInfo.hasSharedStartTime)
+    assert(restoredWorkerEventInfo.getDeliveryCallId == null)
+
+    val delivered = new WorkerEventInfo(1, System.currentTimeMillis(), false, true, 42L)
+    val restoredDelivered =
+      PbSerDeUtils.fromPbWorkerEventInfo(PbSerDeUtils.toPbWorkerEventInfo(delivered))
+    assert(restoredDelivered.isDelivered)
+    assert(!restoredDelivered.hasSharedStartTime)
+    assert(restoredDelivered.getDeliveryCallId == 42L)
   }
 
   test("fromAndToPbWorkerStatus") {

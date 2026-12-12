@@ -166,10 +166,13 @@ message WorkerHeartbeatRequest {
   map<string, int64> estimatedAppDiskUsage = 9; // deprecated
   bool highWorkload = 10;
   optional WorkerStatus workerStatus = 11;
-  // Start time of the worker event carried by the reply to this batched heartbeat.
+  // Event carried by the reply to this batched heartbeat, or to an earlier heartbeat it replaced
+  // in the batch (deliveredCallId is that heartbeat's call id).
   optional int64 deliveredEventStartTime = 12;
   // Worker's call id of this heartbeat, orders it against the worker's decommission reports.
   optional int64 callId = 13;
+  optional int32 deliveredEventType = 14;
+  optional int64 deliveredCallId = 15;
 }
 
 message WorkerStatus {

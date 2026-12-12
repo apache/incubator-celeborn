@@ -475,7 +475,8 @@ object PbSerDeUtils {
       applicationInfos: ConcurrentHashMap[String, ApplicationInfo],
       decommissionWorkers: java.util.Set[WorkerInfo],
       decommissionReportIds: java.util.Map[WorkerInfo, String],
-      recommissionCallIds: java.util.Map[WorkerInfo, java.lang.Long]): PbSnapshotMetaInfo = {
+      recommissionCallIds: java.util.Map[WorkerInfo, java.lang.Long],
+      decommissionReportCallIds: java.util.Map[WorkerInfo, java.lang.Long]): PbSnapshotMetaInfo = {
     val builder = PbSnapshotMetaInfo.newBuilder()
       .setEstimatedPartitionSize(estimatedPartitionSize)
       .addAllRegisteredShuffle(registeredShuffle.asScala.flatMap { appIdAndShuffleId =>
@@ -508,6 +509,9 @@ object PbSerDeUtils {
         case (worker, requestId) => (worker.toUniqueId, requestId)
       }.asJava)
       .putAllRecommissionCallIds(recommissionCallIds.asScala.map {
+        case (worker, callId) => (worker.toUniqueId, callId)
+      }.asJava)
+      .putAllDecommissionReportCallIds(decommissionReportCallIds.asScala.map {
         case (worker, callId) => (worker.toUniqueId, callId)
       }.asJava)
 
@@ -589,18 +593,29 @@ object PbSerDeUtils {
   }
 
   def toPbWorkerEventInfo(workerEventInfo: WorkerEventInfo): PbWorkerEventInfo = {
-    PbWorkerEventInfo.newBuilder()
+    val builder = PbWorkerEventInfo.newBuilder()
       .setEventStartTime(workerEventInfo.getEventStartTime)
       .setWorkerEventType(workerEventInfo.getEventType)
       .setDelivered(workerEventInfo.isDelivered)
-      .build()
+      .setSharedStartTime(workerEventInfo.hasSharedStartTime)
+    val deliveryCallId = workerEventInfo.getDeliveryCallId
+    if (deliveryCallId != null) {
+      builder.setDeliveryCallId(deliveryCallId)
+    }
+    builder.build()
   }
 
   def fromPbWorkerEventInfo(pbWorkerEventInfo: PbWorkerEventInfo): WorkerEventInfo = {
     new WorkerEventInfo(
       pbWorkerEventInfo.getWorkerEventType.getNumber,
       pbWorkerEventInfo.getEventStartTime,
-      pbWorkerEventInfo.getDelivered)
+      pbWorkerEventInfo.getSharedStartTime,
+      pbWorkerEventInfo.getDelivered,
+      if (pbWorkerEventInfo.hasDeliveryCallId) {
+        java.lang.Long.valueOf(pbWorkerEventInfo.getDeliveryCallId)
+      } else {
+        null
+      })
   }
 
   private def toPackedPartitionLocation(
