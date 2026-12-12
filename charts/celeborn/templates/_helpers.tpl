@@ -117,6 +117,21 @@ Create the name of the celeborn image to use
 {{- end }}
 
 {{/*
+Budget of a PodDisruptionBudget, from a `master.podDisruptionBudget` or
+`worker.podDisruptionBudget` value: `minAvailable` when it is set, `maxUnavailable` otherwise,
+and `maxUnavailable: 1` when neither is.
+*/}}
+{{- define "celeborn.podDisruptionBudget.budget" -}}
+{{- if and (not (kindIs "invalid" .minAvailable)) (ne (toString .minAvailable) "") -}}
+minAvailable: {{ .minAvailable }}
+{{- else if and (not (kindIs "invalid" .maxUnavailable)) (ne (toString .maxUnavailable) "") -}}
+maxUnavailable: {{ .maxUnavailable }}
+{{- else -}}
+maxUnavailable: 1
+{{- end -}}
+{{- end -}}
+
+{{/*
 Add a storage type to celeborn.storage.availableTypes in the Celeborn configuration dict "conf",
 unless it is already there. celeborn.storage.activeTypes is the deprecated name of the key.
 */}}
