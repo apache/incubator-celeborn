@@ -23,6 +23,7 @@ import java.util.Map;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.ApplicationMeta;
 import org.apache.celeborn.common.meta.DiskInfo;
+import org.apache.celeborn.common.meta.WorkerEventInfo;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.quota.ResourceConsumption;
@@ -95,7 +96,8 @@ public interface IMetadataHandler {
 
   void handleRemoveWorkersUnavailableInfo(List<WorkerInfo> unavailableWorkers, String requestId);
 
-  void handleWorkerHeartbeat(
+  /** Returns the worker event the reply to this heartbeat carries, or null. */
+  WorkerEventInfo handleWorkerHeartbeat(
       String host,
       int rpcPort,
       int pushPort,

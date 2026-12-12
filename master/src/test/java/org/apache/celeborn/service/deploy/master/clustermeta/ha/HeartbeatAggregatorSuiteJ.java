@@ -19,10 +19,12 @@ package org.apache.celeborn.service.deploy.master.clustermeta.ha;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.ServerSocket;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.After;
 import org.junit.Assert;
@@ -33,23 +35,45 @@ import org.mockito.InOrder;
 import org.mockito.Mockito;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.client.MasterClient;
 import org.apache.celeborn.common.exception.CelebornRuntimeException;
+import org.apache.celeborn.common.meta.WorkerEventInfo;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
+import org.apache.celeborn.common.protocol.PbWorkerStatus;
+import org.apache.celeborn.common.protocol.WorkerEventType;
 import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
+import org.apache.celeborn.service.deploy.master.clustermeta.MetaUtil;
+import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos;
 
 public class HeartbeatAggregatorSuiteJ {
+  private static final AtomicLong CALL_ID = new AtomicLong(1_000);
   private HARaftServer ratisServer;
   private HAMasterMetaManager metaSystem;
   private ApplicationMetricsSource metricsSource;
 
   @Before
   public void init() throws Exception {
-    CelebornConf conf = new CelebornConf();
-    conf.set(CelebornConf.MASTER_HA_HEARTBEAT_BATCH_ENABLED().key(), "true");
     // Use a 1s window (not shorter): on oversubscribed CI runners the handler calls below can
     // be scheduled far apart, and a short window would split the offers into several batches.
-    conf.set(CelebornConf.MASTER_HA_HEARTBEAT_BATCH_INTERVAL().key(), "1s");
+    start("1s", 9998);
+  }
+
+  // No timed flush: heartbeats are applied only by flush() or by a lifecycle request that drains
+  // them, so the apply order is deterministic.
+  private void restartWithManualFlush() throws Exception {
+    shutdown();
+    int port;
+    try (ServerSocket socket = new ServerSocket(0)) {
+      port = socket.getLocalPort();
+    }
+    start("1h", port);
+  }
+
+  private void start(String batchInterval, int ratisPort) throws Exception {
+    CelebornConf conf = new CelebornConf();
+    conf.set(CelebornConf.MASTER_HA_HEARTBEAT_BATCH_ENABLED().key(), "true");
+    conf.set(CelebornConf.MASTER_HA_HEARTBEAT_BATCH_INTERVAL().key(), batchInterval);
     metricsSource = Mockito.mock(ApplicationMetricsSource.class);
     metaSystem = new HAMasterMetaManager(null, conf, null, metricsSource);
     MetaHandler handler = new MetaHandler(metaSystem);
@@ -59,7 +83,7 @@ public class HeartbeatAggregatorSuiteJ {
     conf.set(CelebornConf.HA_MASTER_RATIS_STORAGE_DIR().key(), tmpDir.getAbsolutePath());
     String id = UUID.randomUUID().toString();
     MasterNode masterNode =
-        new MasterNode.Builder().setNodeId(id).setHost("localhost").setRatisPort(9998).build();
+        new MasterNode.Builder().setNodeId(id).setHost("localhost").setRatisPort(ratisPort).build();
     ratisServer =
         HARaftServer.newMasterRatisServer(handler, conf, masterNode, Collections.emptyList());
     metaSystem.setRatisServer(ratisServer);
@@ -479,6 +503,335 @@ public class HeartbeatAggregatorSuiteJ {
     Assert.assertTrue(
         "Stale heartbeat should not overwrite the registered worker state",
         workerInfo.lastHeartbeat() > staleTime);
+  }
+
+  // SteNicholas's case: the worker gets DecommissionThenIdle in the response to a Normal heartbeat
+  // that is still buffered, and its report is applied before that heartbeat.
+  @Test
+  public void testBufferedNormalHeartbeatAppliedAfterReportKeepsWorker() throws Exception {
+    restartWithManualFlush();
+    WorkerInfo worker = registerWorker();
+    long t = System.currentTimeMillis();
+
+    workerEvent(worker, WorkerEventType.DecommissionThenIdle);
+    sendHeartbeat(PbWorkerStatus.State.Normal, t, newRequestId());
+    metaSystem.handleReportWorkerDecommission(Collections.singletonList(worker), newRequestId());
+    Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
+
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
+    sendHeartbeat(PbWorkerStatus.State.InDecommissionThenIdle, t + 1_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
+  }
+
+  // zaynt4606's case: a Normal heartbeat RPC times out and is retried with the same request id.
+  // The retry is answered with DecommissionThenIdle, the worker reports and drains, and only then
+  // does the original RPC reach the aggregator.
+  @Test
+  public void testLateOriginalNormalHeartbeatKeepsDecommissionWorker() throws Exception {
+    restartWithManualFlush();
+    WorkerInfo worker = registerWorker();
+    long normalStart = System.currentTimeMillis() - 10_000;
+    long drainStart = normalStart + 5_000;
+    String normalHeartbeatRequestId = newRequestId();
+
+    workerEvent(worker, WorkerEventType.DecommissionThenIdle);
+    sendHeartbeat(PbWorkerStatus.State.Normal, normalStart, normalHeartbeatRequestId);
+    metaSystem.handleReportWorkerDecommission(Collections.singletonList(worker), newRequestId());
+    sendHeartbeat(PbWorkerStatus.State.InDecommissionThenIdle, drainStart, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
+
+    sendHeartbeat(PbWorkerStatus.State.Normal, normalStart, normalHeartbeatRequestId);
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
+    sendHeartbeat(PbWorkerStatus.State.InDecommissionThenIdle, drainStart, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
+
+    workerEvent(worker, WorkerEventType.Recommission);
+    sendHeartbeat(PbWorkerStatus.State.InDecommissionThenIdle, drainStart, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    sendHeartbeat(PbWorkerStatus.State.Normal, drainStart + 5_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertFalse(metaSystem.decommissionWorkers.contains(worker));
+  }
+
+  // A heartbeat queued before Recommission is applied after it, but its reply did not carry the
+  // event, so a late pre-drain Normal must not complete the Recommission.
+  @Test
+  public void testBatchedHeartbeatQueuedBeforeRecommissionDoesNotMarkDelivery() throws Exception {
+    restartWithManualFlush();
+    WorkerInfo worker = registerWorker();
+    long t = System.currentTimeMillis();
+    drainWorker(worker, t);
+
+    sendHeartbeat(PbWorkerStatus.State.Idle, t + 2_000, newRequestId());
+    workerEvent(worker, WorkerEventType.Recommission);
+    metaSystem.getHeartbeatAggregator().flush();
+    sendHeartbeat(PbWorkerStatus.State.Normal, t - 10_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+
+    Assert.assertEquals(
+        WorkerEventType.Recommission, metaSystem.workerEventInfos.get(worker).getEventType());
+    Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
+    Assert.assertFalse(metaSystem.availableWorkers.contains(worker));
+  }
+
+  // The heartbeat is queued stamped with the event its reply carries. If the admin cancels and
+  // re-issues that event before the flush, the stamp names the old one and does not deliver the
+  // new one.
+  @Test
+  public void testStampForReplacedEventIsNotDelivery() throws Exception {
+    restartWithManualFlush();
+    WorkerInfo worker = registerWorker();
+    long t = System.currentTimeMillis();
+    drainWorker(worker, t);
+    submitWorkerEvent(worker, ResourceProtos.WorkerEventType.Recommission, t - 60_000);
+
+    WorkerEventInfo carried = sendHeartbeat(PbWorkerStatus.State.Idle, t + 2_000, newRequestId());
+    Assert.assertEquals(t - 60_000, carried.getEventStartTime());
+    submitWorkerEvent(worker, ResourceProtos.WorkerEventType.None, t - 55_000);
+    submitWorkerEvent(worker, ResourceProtos.WorkerEventType.Recommission, t - 50_000);
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertFalse(metaSystem.workerEventInfos.get(worker).isDelivered());
+
+    // This reply carries the new event, so only a later Normal heartbeat confirms it.
+    sendHeartbeat(PbWorkerStatus.State.Normal, t + 3_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertNotNull(metaSystem.workerEventInfos.get(worker));
+    Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
+    sendHeartbeat(PbWorkerStatus.State.Normal, t + 3_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertNull(metaSystem.workerEventInfos.get(worker));
+    Assert.assertFalse(metaSystem.decommissionWorkers.contains(worker));
+  }
+
+  // A flush right after call 10 is queued, before its reply is sent, must still apply call 10 as
+  // the heartbeat whose reply carried Recommission.
+  @Test
+  public void testFlushBeforeReplyKeepsDeliveryStamp() throws Exception {
+    restartWithManualFlush();
+    WorkerInfo worker = registerWorker();
+    long t = System.currentTimeMillis();
+    drainWorker(worker, t);
+    workerEvent(worker, WorkerEventType.Recommission);
+    long base = CALL_ID.addAndGet(100);
+
+    WorkerEventInfo carried =
+        sendHeartbeat(PbWorkerStatus.State.Idle, t + 2_000, requestIdAt(base + 10));
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertEquals(WorkerEventType.Recommission, carried.getEventType());
+    WorkerEventInfo pending = metaSystem.workerEventInfos.get(worker);
+    Assert.assertTrue(pending.isDelivered());
+    Assert.assertEquals(Long.valueOf(base + 10), pending.getDeliveryCallId());
+
+    sendHeartbeat(PbWorkerStatus.State.Normal, t + 3_000, requestIdAt(base + 11));
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertNull(metaSystem.workerEventInfos.get(worker));
+    Assert.assertFalse(metaSystem.decommissionWorkers.contains(worker));
+  }
+
+  // Call 12 replaces call 11 in the batch. The delivery stays with call 11, so call 12 being
+  // Normal confirms it. Had the stamp moved to call 12, it would not.
+  @Test
+  public void testCoalescedHeartbeatKeepsEarlierCallDelivery() throws Exception {
+    restartWithManualFlush();
+    WorkerInfo worker = registerWorker();
+    long t = System.currentTimeMillis();
+    drainWorker(worker, t);
+    workerEvent(worker, WorkerEventType.Recommission);
+    long base = CALL_ID.addAndGet(100);
+
+    sendHeartbeat(PbWorkerStatus.State.Idle, t + 2_000, requestIdAt(base + 11));
+    sendHeartbeat(PbWorkerStatus.State.Normal, t + 3_000, requestIdAt(base + 12));
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertNull(metaSystem.workerEventInfos.get(worker));
+    Assert.assertFalse(metaSystem.decommissionWorkers.contains(worker));
+  }
+
+  @Test
+  public void testMergeWorkerHeartbeatKeepsDeliveryEvidence() {
+    ResourceProtos.WorkerHeartbeatRequest unstamped11 = heartbeatRequest(11).build();
+    ResourceProtos.WorkerHeartbeatRequest stamped11 = stamp(heartbeatRequest(11), 100L, 11).build();
+    ResourceProtos.WorkerHeartbeatRequest unstamped12 = heartbeatRequest(12).build();
+    ResourceProtos.WorkerHeartbeatRequest stamped12 = stamp(heartbeatRequest(12), 100L, 12).build();
+    ResourceProtos.WorkerHeartbeatRequest otherEvent12 =
+        stamp(heartbeatRequest(12), 200L, 12).build();
+
+    ResourceProtos.WorkerHeartbeatRequest merged =
+        HeartbeatAggregator.mergeWorkerHeartbeat(stamped11, stamped12);
+    Assert.assertEquals(12, merged.getCallId());
+    Assert.assertEquals(11, merged.getDeliveredCallId());
+    Assert.assertEquals(100L, merged.getDeliveredEventStartTime());
+
+    merged = HeartbeatAggregator.mergeWorkerHeartbeat(stamped11, unstamped12);
+    Assert.assertEquals(12, merged.getCallId());
+    Assert.assertEquals(11, merged.getDeliveredCallId());
+
+    Assert.assertEquals(
+        stamped12, HeartbeatAggregator.mergeWorkerHeartbeat(unstamped11, stamped12));
+    Assert.assertEquals(
+        otherEvent12, HeartbeatAggregator.mergeWorkerHeartbeat(stamped11, otherEvent12));
+  }
+
+  private static ResourceProtos.WorkerHeartbeatRequest.Builder heartbeatRequest(long callId) {
+    return ResourceProtos.WorkerHeartbeatRequest.newBuilder()
+        .setHost("host1")
+        .setRpcPort(1)
+        .setPushPort(2)
+        .setFetchPort(3)
+        .setReplicatePort(4)
+        .setTime(callId)
+        .setCallId(callId);
+  }
+
+  private static ResourceProtos.WorkerHeartbeatRequest.Builder stamp(
+      ResourceProtos.WorkerHeartbeatRequest.Builder heartbeat, long eventStartTime, long callId) {
+    return heartbeat
+        .setDeliveredEventStartTime(eventStartTime)
+        .setDeliveredEventType(ResourceProtos.WorkerEventType.Recommission.getNumber())
+        .setDeliveredCallId(callId);
+  }
+
+  private void submitWorkerEvent(
+      WorkerInfo worker, ResourceProtos.WorkerEventType eventType, long eventStartTime)
+      throws Exception {
+    ratisServer.submitRequest(
+        ResourceProtos.ResourceRequest.newBuilder()
+            .setCmdType(ResourceProtos.Type.WorkerEvent)
+            .setRequestId(newRequestId())
+            .setWorkerEventRequest(
+                ResourceProtos.WorkerEventRequest.newBuilder()
+                    .setWorkerEventType(eventType)
+                    .addWorkerAddress(MetaUtil.infoToAddr(worker))
+                    .setEventStartTime(eventStartTime)
+                    .build())
+            .build());
+  }
+
+  // The leader stamps replies with the event start time from its own clock. A replica applying the
+  // replicated WorkerEvent must store that time, not its own, or the stamp never matches.
+  @Test
+  public void testReplicatedEventStartTimeMatchesLeaderStamp() throws Exception {
+    restartWithManualFlush();
+    WorkerInfo worker = registerWorker();
+    long t = System.currentTimeMillis();
+    drainWorker(worker, t);
+    long leaderEventStartTime = t - 60_000;
+
+    ratisServer.submitRequest(
+        ResourceProtos.ResourceRequest.newBuilder()
+            .setCmdType(ResourceProtos.Type.WorkerEvent)
+            .setRequestId(newRequestId())
+            .setWorkerEventRequest(
+                ResourceProtos.WorkerEventRequest.newBuilder()
+                    .setWorkerEventType(ResourceProtos.WorkerEventType.Recommission)
+                    .addWorkerAddress(MetaUtil.infoToAddr(worker))
+                    .setEventStartTime(leaderEventStartTime)
+                    .build())
+            .build());
+    Assert.assertEquals(
+        leaderEventStartTime, metaSystem.workerEventInfos.get(worker).getEventStartTime());
+
+    sendHeartbeat(PbWorkerStatus.State.Idle, t + 2_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    sendHeartbeat(PbWorkerStatus.State.Normal, t + 3_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertNull(metaSystem.workerEventInfos.get(worker));
+    Assert.assertFalse(metaSystem.decommissionWorkers.contains(worker));
+  }
+
+  private void drainWorker(WorkerInfo worker, long t) {
+    workerEvent(worker, WorkerEventType.DecommissionThenIdle);
+    metaSystem.handleReportWorkerDecommission(Collections.singletonList(worker), newRequestId());
+    sendHeartbeat(PbWorkerStatus.State.InDecommissionThenIdle, t + 1_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    sendHeartbeat(PbWorkerStatus.State.Idle, t + 2_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
+    Assert.assertNull(metaSystem.workerEventInfos.get(worker));
+  }
+
+  // Second decommission cycle: the recommission Normal heartbeat is still buffered when the admin
+  // decommissions the worker again and the worker reports. The buffered Normal is applied after the
+  // report, but the Recommission event it would confirm is already replaced.
+  @Test
+  public void testSecondCycleReportAfterBufferedRecommissionKeepsWorker() throws Exception {
+    restartWithManualFlush();
+    WorkerInfo worker = registerWorker();
+    long t = System.currentTimeMillis();
+
+    workerEvent(worker, WorkerEventType.DecommissionThenIdle);
+    metaSystem.handleReportWorkerDecommission(Collections.singletonList(worker), newRequestId());
+    sendHeartbeat(PbWorkerStatus.State.InDecommissionThenIdle, t + 1_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    sendHeartbeat(PbWorkerStatus.State.Idle, t + 2_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
+    Assert.assertNull(metaSystem.workerEventInfos.get(worker));
+
+    workerEvent(worker, WorkerEventType.Recommission);
+    sendHeartbeat(PbWorkerStatus.State.Normal, t + 3_000, newRequestId());
+    workerEvent(worker, WorkerEventType.DecommissionThenIdle);
+    metaSystem.handleReportWorkerDecommission(Collections.singletonList(worker), newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+    sendHeartbeat(PbWorkerStatus.State.InDecommissionThenIdle, t + 4_000, newRequestId());
+    metaSystem.getHeartbeatAggregator().flush();
+
+    Assert.assertEquals(PbWorkerStatus.State.InDecommissionThenIdle, workerState(worker));
+    Assert.assertTrue(metaSystem.decommissionWorkers.contains(worker));
+  }
+
+  private void workerEvent(WorkerInfo worker, WorkerEventType eventType) {
+    metaSystem.handleWorkerEvent(
+        eventType.getNumber(), Collections.singletonList(worker), newRequestId());
+  }
+
+  // Worker call ids only grow, and heartbeats are ordered against each other by them.
+  private static String newRequestId() {
+    return requestIdAt(CALL_ID.incrementAndGet());
+  }
+
+  private static String requestIdAt(long callId) {
+    return MasterClient.encodeRequestId(UUID.randomUUID().toString(), callId);
+  }
+
+  private WorkerInfo registerWorker() {
+    metaSystem.handleRegisterWorker(
+        "host1",
+        1,
+        2,
+        3,
+        4,
+        5,
+        "networkLocation1",
+        new HashMap<>(),
+        new HashMap<>(),
+        UUID.randomUUID().toString() + "#1");
+    Assert.assertEquals(1, metaSystem.workersMap.size());
+    return new WorkerInfo("host1", 1, 2, 3, 4);
+  }
+
+  private PbWorkerStatus.State workerState(WorkerInfo worker) {
+    return metaSystem.workersMap.get(worker.toUniqueId()).getWorkerStatus().getState();
+  }
+
+  private WorkerEventInfo sendHeartbeat(
+      PbWorkerStatus.State state, long stateStartTime, String requestId) {
+    return metaSystem.handleWorkerHeartbeat(
+        "host1",
+        1,
+        2,
+        3,
+        4,
+        new HashMap<>(),
+        new HashMap<>(),
+        System.currentTimeMillis(),
+        false,
+        new WorkerStatus(state.getNumber(), stateStartTime),
+        requestId);
   }
 
   private long lastAppliedIndex() {

@@ -41,7 +41,7 @@ import org.apache.celeborn.common.client.MasterClient
 import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
-import org.apache.celeborn.common.meta.{DiskInfo, WorkerInfo, WorkerStatus}
+import org.apache.celeborn.common.meta.{DiskInfo, WorkerEventInfo, WorkerInfo, WorkerStatus}
 import org.apache.celeborn.common.metrics.{ClientMetric, MetricsSystem, MetricType, WorkerStats}
 import org.apache.celeborn.common.metrics.source.{JVMCPUSource, JVMSource, ResourceConsumptionSource, Role, SystemMiscSource, ThreadPoolSource}
 import org.apache.celeborn.common.network.CelebornRackResolver
@@ -806,10 +806,12 @@ private[celeborn] class Master(
       workerStats: Option[WorkerStats],
       requestId: String): Unit = {
     val registered = statusSystem.workersMap.containsKey(targetWorker.toUniqueId)
+    var workerEventInfo: WorkerEventInfo = null
     if (!registered) {
       logWarning(s"Received heartbeat from unknown worker ${targetWorker.toUniqueId}.")
+      workerEventInfo = statusSystem.workerEventInfos.get(targetWorker)
     } else {
-      statusSystem.handleWorkerHeartbeat(
+      workerEventInfo = statusSystem.handleWorkerHeartbeat(
         targetWorker.host,
         targetWorker.rpcPort,
         targetWorker.pushPort,
@@ -841,7 +843,6 @@ private[celeborn] class Master(
       "EXPIRE",
       Seq(s"worker=${targetWorker.toUniqueId}"))
 
-    val workerEventInfo = statusSystem.workerEventInfos.get(targetWorker)
     if (workerEventInfo == null) {
       context.reply(HeartbeatFromWorkerResponse(
         expiredShuffleKeys,

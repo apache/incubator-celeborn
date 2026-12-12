@@ -27,6 +27,7 @@ import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.ApplicationMeta;
 import org.apache.celeborn.common.meta.DiskInfo;
+import org.apache.celeborn.common.meta.WorkerEventInfo;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.network.CelebornRackResolver;
@@ -149,7 +150,7 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
   }
 
   @Override
-  public void handleWorkerHeartbeat(
+  public WorkerEventInfo handleWorkerHeartbeat(
       String host,
       int rpcPort,
       int pushPort,
@@ -162,9 +163,22 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
       WorkerStatus workerStatus,
       String requestId) {
     updateWorkerHeartbeatMeta(
-        host, rpcPort, pushPort, fetchPort, replicatePort, disks, time, workerStatus, highWorkload);
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        disks,
+        time,
+        workerStatus,
+        highWorkload,
+        false,
+        null,
+        null,
+        callIdOf(requestId));
     updateWorkerResourceConsumptions(
         host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
+    return workerEventInfos.get(new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort));
   }
 
   @Override
@@ -211,6 +225,6 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
 
   @Override
   public void handleReportWorkerDecommission(List<WorkerInfo> workers, String requestId) {
-    updateMetaByReportWorkerDecommission(workers);
+    updateMetaByReportWorkerDecommission(workers, requestId);
   }
 }

@@ -41,6 +41,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.client.MasterClient;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.ApplicationInfo;
 import org.apache.celeborn.common.meta.ApplicationMeta;
@@ -52,6 +53,7 @@ import org.apache.celeborn.common.metrics.WorkerStats;
 import org.apache.celeborn.common.network.CelebornRackResolver;
 import org.apache.celeborn.common.protocol.PbSnapshotMetaInfo;
 import org.apache.celeborn.common.protocol.PbWorkerStatus;
+import org.apache.celeborn.common.protocol.WorkerEventType;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 import org.apache.celeborn.common.rpc.RpcEnv;
 import org.apache.celeborn.common.util.JavaUtils;
@@ -87,6 +89,18 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   public final Set<WorkerInfo> manuallyExcludedWorkers = ConcurrentHashMap.newKeySet();
   public final Set<WorkerInfo> shutdownWorkers = ConcurrentHashMap.newKeySet();
   public final Set<WorkerInfo> decommissionWorkers = ConcurrentHashMap.newKeySet();
+  // Last applied ReportWorkerDecommission request id per worker, so a delayed retry of a report
+  // for a drain that already ended (worker recommissioned) does not re-add the worker.
+  public final ConcurrentHashMap<WorkerInfo, String> decommissionReportIds =
+      JavaUtils.newConcurrentHashMap();
+  // Worker call id of the latest Normal heartbeat that completed a Recommission. A report with a
+  // lower call id was sent before the worker came back, so its drain is over.
+  public final ConcurrentHashMap<WorkerInfo, Long> recommissionCallIds =
+      JavaUtils.newConcurrentHashMap();
+  // Highest worker call id of an applied decommission report. A recommission confirmed by an
+  // earlier call does not end that drain.
+  public final ConcurrentHashMap<WorkerInfo, Long> decommissionReportCallIds =
+      JavaUtils.newConcurrentHashMap();
   public final Set<WorkerInfo> workerLostEvents = ConcurrentHashMap.newKeySet();
 
   protected RpcEnv rpcEnv;
@@ -292,6 +306,9 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
           shutdownWorkers.remove(workerInfo);
           workerEventInfos.remove(workerInfo);
           decommissionWorkers.remove(workerInfo);
+          decommissionReportIds.remove(workerInfo);
+          recommissionCallIds.remove(workerInfo);
+          decommissionReportCallIds.remove(workerInfo);
           updateAvailableWorkers(workerInfo);
         }
       }
@@ -326,6 +343,32 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     }
   }
 
+  /**
+   * A Normal heartbeat at worker call callId confirmed the worker got Recommission. Recommission
+   * reaches a worker only through the event, so the worker is back whatever drain state this master
+   * saw, unless it reported a new drain in a later call. Reports from earlier calls belong to a
+   * drain the worker has left. Caller holds the workersMap lock.
+   */
+  private void completeRecommission(WorkerInfo worker, Long callId) {
+    if (callId != null) {
+      recommissionCallIds.merge(worker, callId, Math::max);
+      Long reportCallId = decommissionReportCallIds.get(worker);
+      if (reportCallId != null && reportCallId > callId) {
+        LOG.info(
+            "Worker {} recommissioned at call {}, kept in decommission workers for its report at"
+                + " call {}",
+            worker.toUniqueId(),
+            callId,
+            reportCallId);
+        return;
+      }
+    }
+    if (decommissionWorkers.remove(worker)) {
+      LOG.info(
+          "Worker {} is recommissioned, removed from decommission workers", worker.toUniqueId());
+    }
+  }
+
   public void updateWorkerHeartbeatMeta(
       String host,
       int rpcPort,
@@ -336,6 +379,41 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       long time,
       WorkerStatus workerStatus,
       boolean highWorkload) {
+    updateWorkerHeartbeatMeta(
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        disks,
+        time,
+        workerStatus,
+        highWorkload,
+        false,
+        null,
+        null,
+        null);
+  }
+
+  /**
+   * A batched heartbeat is applied after its reply was sent, so it marks the event delivered only
+   * if the leader stamped it with the event that reply carried. The stamp may come from an earlier
+   * heartbeat this one replaced in the batch, deliveredCallId is then that heartbeat's call id.
+   */
+  public void updateWorkerHeartbeatMeta(
+      String host,
+      int rpcPort,
+      int pushPort,
+      int fetchPort,
+      int replicatePort,
+      Map<String, DiskInfo> disks,
+      long time,
+      WorkerStatus workerStatus,
+      boolean highWorkload,
+      boolean batched,
+      WorkerEventInfo deliveredEvent,
+      Long deliveredCallId,
+      Long callId) {
     WorkerInfo worker =
         new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort, -1, disks, null);
     AtomicLong availableSlots = new AtomicLong();
@@ -353,11 +431,48 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     }
 
     WorkerEventInfo workerEventInfo = workerEventInfos.get(worker);
+    // A Normal heartbeat completes Recommission only if a reply carried the event to an earlier
+    // worker call. A Normal heartbeat at or below that call may predate the drain.
+    boolean deliveredBefore = false;
+    if (workerEventInfo != null) {
+      boolean replyCarriedEvent;
+      Long carrierCallId;
+      if (batched) {
+        replyCarriedEvent =
+            deliveredEvent != null
+                && workerEventInfo.matchesStamp(
+                    deliveredEvent.getEventType().getNumber(), deliveredEvent.getEventStartTime());
+        carrierCallId = deliveredCallId;
+      } else {
+        replyCarriedEvent = true;
+        carrierCallId = callId;
+      }
+      deliveredBefore =
+          workerEventInfo.deliveredBefore(callId)
+              || (replyCarriedEvent
+                  && carrierCallId != null
+                  && callId != null
+                  && carrierCallId < callId);
+      if (replyCarriedEvent) {
+        workerEventInfo.markDelivered(carrierCallId);
+      }
+    }
     if (workerEventInfo != null
-        && WorkerStatusUtils.meetFinalState(workerEventInfo, workerStatus)) {
-      workerEventInfos.remove(worker);
-      if (workerStatus.getState() == PbWorkerStatus.State.Normal) {
-        shutdownWorkers.remove(worker);
+        && WorkerStatusUtils.meetFinalState(workerEventInfo, workerStatus)
+        && (deliveredBefore || workerEventInfo.getEventType() != WorkerEventType.Recommission)) {
+      // Under the lock that guards registration, event updates and decommission reports, and only
+      // if this is still the worker's event, so a re-issued event, its decommission report and a
+      // re-registration are kept.
+      synchronized (workersMap) {
+        if (workerEventInfos.get(worker) == workerEventInfo) {
+          workerEventInfos.remove(worker);
+          if (workerStatus.getState() == PbWorkerStatus.State.Normal) {
+            shutdownWorkers.remove(worker);
+            if (workerEventInfo.getEventType() == WorkerEventType.Recommission) {
+              completeRecommission(worker, callId);
+            }
+          }
+        }
       }
     }
 
@@ -438,6 +553,9 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       excludedWorkers.remove(workerInfo);
       workerEventInfos.remove(workerInfo);
       decommissionWorkers.remove(workerInfo);
+      decommissionReportIds.remove(workerInfo);
+      recommissionCallIds.remove(workerInfo);
+      decommissionReportCallIds.remove(workerInfo);
       updateAvailableWorkers(workerInfo);
     }
   }
@@ -470,7 +588,10 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
                 workerEventInfos,
                 applicationMetas,
                 applicationInfos,
-                decommissionWorkers)
+                decommissionWorkers,
+                decommissionReportIds,
+                recommissionCallIds,
+                decommissionReportCallIds)
             .toByteArray();
     Files.write(file.toPath(), snapshotBytes);
   }
@@ -562,6 +683,16 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
           snapshotMetaInfo.getDecommissionWorkersList().stream()
               .map(PbSerDeUtils::fromPbWorkerInfo)
               .collect(Collectors.toSet()));
+      snapshotMetaInfo
+          .getDecommissionReportIdsMap()
+          .forEach((key, value) -> decommissionReportIds.put(WorkerInfo.fromUniqueId(key), value));
+      snapshotMetaInfo
+          .getRecommissionCallIdsMap()
+          .forEach((key, value) -> recommissionCallIds.put(WorkerInfo.fromUniqueId(key), value));
+      snapshotMetaInfo
+          .getDecommissionReportCallIdsMap()
+          .forEach(
+              (key, value) -> decommissionReportCallIds.put(WorkerInfo.fromUniqueId(key), value));
 
       partitionTotalWritten.add(snapshotMetaInfo.getPartitionTotalWritten());
       partitionTotalFileCount.add(snapshotMetaInfo.getPartitionTotalFileCount());
@@ -611,6 +742,9 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     excludedWorkers.clear();
     shutdownWorkers.clear();
     decommissionWorkers.clear();
+    decommissionReportIds.clear();
+    recommissionCallIds.clear();
+    decommissionReportCallIds.clear();
     manuallyExcludedWorkers.clear();
     workerLostEvents.clear();
     partitionTotalWritten.reset();
@@ -637,7 +771,20 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   }
 
   public void updateWorkerEventMeta(int workerEventTypeValue, List<WorkerInfo> workerInfoList) {
-    long eventTime = System.currentTimeMillis();
+    updateWorkerEventMeta(workerEventTypeValue, workerInfoList, System.currentTimeMillis());
+  }
+
+  public void updateWorkerEventMeta(
+      int workerEventTypeValue, List<WorkerInfo> workerInfoList, long eventTime) {
+    updateWorkerEventMeta(workerEventTypeValue, workerInfoList, eventTime, true);
+  }
+
+  /** @param sharedStartTime whether every replica gets the same eventTime */
+  public void updateWorkerEventMeta(
+      int workerEventTypeValue,
+      List<WorkerInfo> workerInfoList,
+      long eventTime,
+      boolean sharedStartTime) {
     ResourceProtos.WorkerEventType eventType =
         ResourceProtos.WorkerEventType.forNumber(workerEventTypeValue);
     synchronized (this.workersMap) {
@@ -649,7 +796,10 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
             workerEventInfos.remove(workerInfo);
             updateAvailableWorkers(workerInfo);
           } else {
-            workerEventInfos.put(workerInfo, new WorkerEventInfo(eventType.getNumber(), eventTime));
+            workerEventInfos.put(
+                workerInfo,
+                new WorkerEventInfo(
+                    eventType.getNumber(), eventTime, sharedStartTime, false, null));
             availableWorkers.remove(workerInfo);
           }
         }
@@ -657,10 +807,58 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     }
   }
 
-  public void updateMetaByReportWorkerDecommission(List<WorkerInfo> workers) {
+  public void updateMetaByReportWorkerDecommission(List<WorkerInfo> workers, String requestId) {
+    updateMetaByReportWorkerDecommission(workers, requestId, callIdOf(requestId));
+  }
+
+  /**
+   * @param reportCallId the worker's call id of the report, or null if unknown. A report older than
+   *     the latest heartbeat that carried Recommission to the worker belongs to a drain the worker
+   *     already left, so it is ignored.
+   */
+  public void updateMetaByReportWorkerDecommission(
+      List<WorkerInfo> workers, String requestId, Long reportCallId) {
+    // Retries of one report share its request id. Only ZERO_UUID (not decodable) is untracked,
+    // fresh master-generated ids are tracked but never collide.
+    boolean trackable = requestId != null && MasterClient.decodeRequestId(requestId) != null;
     synchronized (this.workersMap) {
-      decommissionWorkers.addAll(workers);
-      availableWorkers.removeAll(workers);
+      for (WorkerInfo worker : workers) {
+        Long recommissionCallId = recommissionCallIds.get(worker);
+        if (reportCallId != null
+            && recommissionCallId != null
+            && reportCallId < recommissionCallId) {
+          LOG.info(
+              "Ignore decommission report {} for worker {} sent before its recommission",
+              requestId,
+              worker.toUniqueId());
+          continue;
+        }
+        if (trackable && requestId.equals(decommissionReportIds.put(worker, requestId))) {
+          LOG.info(
+              "Ignore duplicate decommission report {} for worker {}",
+              requestId,
+              worker.toUniqueId());
+          continue;
+        }
+        if (reportCallId != null) {
+          decommissionReportCallIds.merge(worker, reportCallId, Math::max);
+        }
+        decommissionWorkers.add(worker);
+        availableWorkers.remove(worker);
+      }
+    }
+  }
+
+  /** The call id the worker encoded in a request id, or null if it carries none. */
+  public static Long callIdOf(String requestId) {
+    if (requestId == null) {
+      return null;
+    }
+    try {
+      Tuple2<String, Long> decoded = MasterClient.decodeRequestId(requestId);
+      return decoded == null ? null : decoded._2;
+    } catch (RuntimeException e) {
+      return null;
     }
   }
 

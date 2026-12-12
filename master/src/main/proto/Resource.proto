@@ -166,6 +166,13 @@ message WorkerHeartbeatRequest {
   map<string, int64> estimatedAppDiskUsage = 9; // deprecated
   bool highWorkload = 10;
   optional WorkerStatus workerStatus = 11;
+  // Event carried by the reply to this batched heartbeat, or to an earlier heartbeat it replaced
+  // in the batch (deliveredCallId is that heartbeat's call id).
+  optional int64 deliveredEventStartTime = 12;
+  // Worker's call id of this heartbeat, orders it against the worker's decommission reports.
+  optional int64 callId = 13;
+  optional int32 deliveredEventType = 14;
+  optional int64 deliveredCallId = 15;
 }
 
 message WorkerStatus {
@@ -201,6 +208,8 @@ message ReportWorkerUnavailableRequest {
 
 message ReportWorkerDecommissionRequest {
   repeated WorkerAddress workers = 1;
+  // The worker's request id, set only when it carries a call id.
+  string requestId = 2;
 }
 
 message RemoveWorkersUnavailableInfoRequest {
@@ -210,6 +219,9 @@ message RemoveWorkersUnavailableInfoRequest {
 message WorkerEventRequest {
   repeated WorkerAddress workerAddress = 1;
   WorkerEventType workerEventType = 2;
+  // Leader clock, so every replica stores the same event start time. Field 3 is requestId in
+  // PbWorkerEventRequest, which parses this entry on apply.
+  optional int64 eventStartTime = 4;
 }
 
 message WorkerAddress {

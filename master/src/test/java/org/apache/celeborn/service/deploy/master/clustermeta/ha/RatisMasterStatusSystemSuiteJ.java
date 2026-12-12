@@ -24,6 +24,7 @@ import static org.mockito.Mockito.when;
 import java.io.File;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.file.Files;
 import java.util.*;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -51,6 +52,7 @@ import org.apache.celeborn.common.exception.CelebornRuntimeException;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.ApplicationMeta;
 import org.apache.celeborn.common.meta.DiskInfo;
+import org.apache.celeborn.common.meta.WorkerEventInfo;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.metrics.WorkerStats;
@@ -63,6 +65,7 @@ import org.apache.celeborn.common.network.sasl.registration.RegistrationClientBo
 import org.apache.celeborn.common.network.sasl.registration.RegistrationInfo;
 import org.apache.celeborn.common.network.sasl.registration.RegistrationServerBootstrap;
 import org.apache.celeborn.common.network.util.TransportConf;
+import org.apache.celeborn.common.protocol.PbWorkerStatus;
 import org.apache.celeborn.common.protocol.WorkerEventType;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 import org.apache.celeborn.common.rpc.RpcAddress;
@@ -2542,6 +2545,327 @@ public class RatisMasterStatusSystemSuiteJ {
     Assert.assertEquals(2, STATUSSYSTEM1.availableWorkers.size());
     Assert.assertEquals(2, STATUSSYSTEM2.availableWorkers.size());
     Assert.assertEquals(2, STATUSSYSTEM3.availableWorkers.size());
+  }
+
+  @Test
+  public void testRecommissionHeartbeatRemovesDecommissionWorker() throws InterruptedException {
+    AbstractMetaManager statusSystem = pickLeaderStatusSystem();
+    Assert.assertNotNull(statusSystem);
+
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        getNewReqeustId());
+    statusSystem.handleRegisterWorker(
+        HOSTNAME2,
+        RPCPORT2,
+        PUSHPORT2,
+        FETCHPORT2,
+        REPLICATEPORT2,
+        INTERNALPORT2,
+        NETWORK_LOCATION2,
+        disks2,
+        userResourceConsumption2,
+        getNewReqeustId());
+
+    WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    WorkerInfo worker2 = new WorkerInfo(HOSTNAME2, RPCPORT2, PUSHPORT2, FETCHPORT2, REPLICATEPORT2);
+    statusSystem.handleWorkerEvent(
+        WorkerEventType.DecommissionThenIdle.getNumber(),
+        Arrays.asList(worker1, worker2),
+        getNewReqeustId());
+    statusSystem.handleReportWorkerDecommission(Arrays.asList(worker1, worker2), getNewReqeustId());
+    statusSystem.handleWorkerEvent(
+        WorkerEventType.Recommission.getNumber(),
+        Collections.singletonList(worker1),
+        getNewReqeustId());
+    List<HAMasterMetaManager> systems = Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3);
+    deliverRecommissionToWorker1(statusSystem, systems, worker1);
+    heartbeatWorker1(statusSystem, PbWorkerStatus.State.Normal);
+    waitFor(
+        () ->
+            systems.stream()
+                .allMatch(
+                    system ->
+                        Collections.singleton(worker2)
+                                .equals(new HashSet<>(system.decommissionWorkers))
+                            && system.availableWorkers.contains(worker1)),
+        "the recommissioned worker to leave decommissionWorkers on all masters");
+  }
+
+  @Test
+  public void testDecommissionReportRetryAfterRecommissionIsIgnored() throws InterruptedException {
+    AbstractMetaManager statusSystem = pickLeaderStatusSystem();
+    Assert.assertNotNull(statusSystem);
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        getNewReqeustId());
+    WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    List<WorkerInfo> workers = Collections.singletonList(worker1);
+    List<HAMasterMetaManager> systems = Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3);
+    // MasterClient keeps one request ID across the retries of a report.
+    String reportId = getNewReqeustId();
+    statusSystem.handleWorkerEvent(
+        WorkerEventType.DecommissionThenIdle.getNumber(), workers, getNewReqeustId());
+    statusSystem.handleReportWorkerDecommission(workers, reportId);
+    heartbeatWorker1(statusSystem, PbWorkerStatus.State.Idle);
+    statusSystem.handleWorkerEvent(
+        WorkerEventType.Recommission.getNumber(), workers, getNewReqeustId());
+    deliverRecommissionToWorker1(statusSystem, systems, worker1);
+    heartbeatWorker1(statusSystem, PbWorkerStatus.State.Normal);
+    waitFor(
+        () ->
+            systems.stream()
+                .allMatch(
+                    system ->
+                        !system.decommissionWorkers.contains(worker1)
+                            && system.availableWorkers.contains(worker1)),
+        "the recommissioned worker to leave decommissionWorkers on all masters");
+
+    // The original attempt of the acknowledged report lands after the recommission. Raft applies
+    // in order, so once a later registration is applied everywhere, the late report has been too.
+    statusSystem.handleReportWorkerDecommission(workers, reportId);
+    statusSystem.handleRegisterWorker(
+        HOSTNAME2,
+        RPCPORT2,
+        PUSHPORT2,
+        FETCHPORT2,
+        REPLICATEPORT2,
+        INTERNALPORT2,
+        NETWORK_LOCATION2,
+        disks2,
+        userResourceConsumption2,
+        getNewReqeustId());
+    WorkerInfo worker2 = new WorkerInfo(HOSTNAME2, RPCPORT2, PUSHPORT2, FETCHPORT2, REPLICATEPORT2);
+    waitFor(
+        () ->
+            systems.stream()
+                .allMatch(system -> system.workersMap.containsKey(worker2.toUniqueId())),
+        "a later registration to apply on all masters");
+    for (HAMasterMetaManager system : systems) {
+      Assert.assertFalse(system.decommissionWorkers.contains(worker1));
+    }
+  }
+
+  @Test
+  public void testDecommissionReportDelayedPastRecommissionIsIgnored() throws InterruptedException {
+    AbstractMetaManager statusSystem = pickLeaderStatusSystem();
+    Assert.assertNotNull(statusSystem);
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        getNewReqeustId());
+    WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    List<WorkerInfo> workers = Collections.singletonList(worker1);
+    List<HAMasterMetaManager> systems = Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3);
+    statusSystem.handleWorkerEvent(
+        WorkerEventType.DecommissionThenIdle.getNumber(), workers, getNewReqeustId());
+    // The worker sends its report when the drain starts, but no attempt is applied until the
+    // drain has been recommissioned.
+    String reportId = getNewReqeustId();
+    heartbeatWorker1(statusSystem, PbWorkerStatus.State.Idle);
+    statusSystem.handleWorkerEvent(
+        WorkerEventType.Recommission.getNumber(), workers, getNewReqeustId());
+    deliverRecommissionToWorker1(statusSystem, systems, worker1);
+    heartbeatWorker1(statusSystem, PbWorkerStatus.State.Normal);
+    waitFor(
+        () ->
+            systems.stream()
+                .allMatch(
+                    system ->
+                        !system.workerEventInfos.containsKey(worker1)
+                            && system.availableWorkers.contains(worker1)),
+        "the recommission to complete on all masters");
+
+    // Raft applies in order, so once a later registration is applied everywhere, the late
+    // report has been too.
+    statusSystem.handleReportWorkerDecommission(workers, reportId);
+    statusSystem.handleRegisterWorker(
+        HOSTNAME2,
+        RPCPORT2,
+        PUSHPORT2,
+        FETCHPORT2,
+        REPLICATEPORT2,
+        INTERNALPORT2,
+        NETWORK_LOCATION2,
+        disks2,
+        userResourceConsumption2,
+        getNewReqeustId());
+    WorkerInfo worker2 = new WorkerInfo(HOSTNAME2, RPCPORT2, PUSHPORT2, FETCHPORT2, REPLICATEPORT2);
+    waitFor(
+        () ->
+            systems.stream()
+                .allMatch(system -> system.workersMap.containsKey(worker2.toUniqueId())),
+        "a later registration to apply on all masters");
+    for (HAMasterMetaManager system : systems) {
+      Assert.assertFalse(system.decommissionWorkers.contains(worker1));
+      Assert.assertTrue(system.availableWorkers.contains(worker1));
+    }
+
+    // A drain the worker starts after the recommission still counts.
+    statusSystem.handleReportWorkerDecommission(workers, getNewReqeustId());
+    waitFor(
+        () -> systems.stream().allMatch(system -> system.decommissionWorkers.contains(worker1)),
+        "a new drain's report to apply on all masters");
+  }
+
+  @Test
+  public void testWorkerEventStartTimeIsReplicated() throws InterruptedException {
+    AbstractMetaManager statusSystem = pickLeaderStatusSystem();
+    Assert.assertNotNull(statusSystem);
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        getNewReqeustId());
+    WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    List<HAMasterMetaManager> systems = Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3);
+    statusSystem.handleWorkerEvent(
+        WorkerEventType.Recommission.getNumber(),
+        Collections.singletonList(worker1),
+        getNewReqeustId());
+    waitFor(
+        () -> systems.stream().allMatch(system -> system.workerEventInfos.get(worker1) != null),
+        "the worker event to apply on all masters");
+
+    // Each replica would otherwise stamp the event with its own apply time.
+    long leaderStartTime = statusSystem.workerEventInfos.get(worker1).getEventStartTime();
+    for (HAMasterMetaManager system : systems) {
+      Assert.assertEquals(
+          leaderStartTime, system.workerEventInfos.get(worker1).getEventStartTime());
+    }
+  }
+
+  /**
+   * Applies an Idle heartbeat whose reply carries Recommission. Waits for it on all masters, so the
+   * aggregator does not coalesce it with the next heartbeat.
+   */
+  private void deliverRecommissionToWorker1(
+      AbstractMetaManager statusSystem, List<HAMasterMetaManager> systems, WorkerInfo worker1)
+      throws InterruptedException {
+    heartbeatWorker1(statusSystem, PbWorkerStatus.State.Idle);
+    waitFor(
+        () ->
+            systems.stream()
+                .allMatch(
+                    system -> {
+                      WorkerEventInfo event = system.workerEventInfos.get(worker1);
+                      return event != null && event.isDelivered();
+                    }),
+        "the Recommission event to be delivered on all masters");
+  }
+
+  private void heartbeatWorker1(AbstractMetaManager statusSystem, PbWorkerStatus.State state) {
+    statusSystem.handleWorkerHeartbeat(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        disks1,
+        userResourceConsumption1,
+        1,
+        false,
+        new WorkerStatus(state.getNumber(), System.currentTimeMillis()),
+        getNewReqeustId());
+  }
+
+  @Test
+  public void testSnapshotRestoredMasterAgreesOnRecommission() throws IOException {
+    WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    long t = System.currentTimeMillis();
+    HAMasterMetaManager live = new HAMasterMetaManager(mockRpcEnv, new CelebornConf());
+    live.updateRegisterWorkerMeta(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1);
+    live.updateWorkerEventMeta(
+        WorkerEventType.DecommissionThenIdle.getNumber(), Collections.singletonList(worker1));
+    live.updateMetaByReportWorkerDecommission(
+        Collections.singletonList(worker1), getNewReqeustId());
+    live.updateWorkerHeartbeatMeta(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        disks1,
+        t,
+        new WorkerStatus(PbWorkerStatus.State.Idle.getNumber(), t + 1_000),
+        false);
+    live.updateWorkerEventMeta(
+        WorkerEventType.Recommission.getNumber(), Collections.singletonList(worker1));
+    // The reply to this Idle heartbeat delivers Recommission.
+    live.updateWorkerHeartbeatMeta(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        disks1,
+        t,
+        new WorkerStatus(PbWorkerStatus.State.Idle.getNumber(), t + 1_000),
+        false);
+
+    // A restored master loses the worker status, but not the event or decommissionWorkers.
+    HAMasterMetaManager restored = new HAMasterMetaManager(mockRpcEnv, new CelebornConf());
+    File snapshot = Files.createTempFile("celeborn-meta", ".snapshot").toFile();
+    try {
+      live.writeMetaInfoToFile(snapshot);
+      restored.restoreMetaFromFile(snapshot);
+    } finally {
+      snapshot.delete();
+    }
+    Assert.assertEquals(
+        Collections.singleton(worker1), new HashSet<>(restored.decommissionWorkers));
+    Assert.assertTrue(restored.workerEventInfos.get(worker1).isDelivered());
+
+    for (HAMasterMetaManager system : Arrays.asList(live, restored)) {
+      system.updateWorkerHeartbeatMeta(
+          HOSTNAME1,
+          RPCPORT1,
+          PUSHPORT1,
+          FETCHPORT1,
+          REPLICATEPORT1,
+          disks1,
+          t,
+          new WorkerStatus(PbWorkerStatus.State.Normal.getNumber(), t + 2_000),
+          false);
+      Assert.assertTrue(system.decommissionWorkers.isEmpty());
+    }
   }
 
   @Test

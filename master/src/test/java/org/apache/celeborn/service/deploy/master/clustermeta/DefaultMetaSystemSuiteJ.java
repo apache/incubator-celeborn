@@ -48,10 +48,13 @@ import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.ApplicationMeta;
 import org.apache.celeborn.common.meta.DiskInfo;
 import org.apache.celeborn.common.meta.DiskStatus;
+import org.apache.celeborn.common.meta.WorkerEventInfo;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.metrics.source.NamedGauge;
 import org.apache.celeborn.common.network.CelebornRackResolver;
+import org.apache.celeborn.common.protocol.PbWorkerStatus;
+import org.apache.celeborn.common.protocol.WorkerEventType;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 import org.apache.celeborn.common.rpc.RpcEndpointAddress;
 import org.apache.celeborn.common.rpc.RpcEndpointRef;
@@ -1348,6 +1351,431 @@ public class DefaultMetaSystemSuiteJ {
     assertEquals(1, statusSystem.decommissionWorkers.size());
     assertTrue(statusSystem.excludedWorkers.isEmpty());
     assertEquals(2, statusSystem.availableWorkers.size());
+  }
+
+  @Test
+  public void testRecommissionHeartbeatRemovesDecommissionWorker() {
+    WorkerInfo worker1 = registerAndReportDecommissionWorker1();
+    statusSystem.handleRegisterWorker(
+        HOSTNAME2,
+        RPCPORT2,
+        PUSHPORT2,
+        FETCHPORT2,
+        REPLICATEPORT2,
+        INTERNALPORT2,
+        NETWORK_LOCATION2,
+        disks2,
+        userResourceConsumption2,
+        getNewReqeustId());
+    WorkerInfo worker2 = new WorkerInfo(HOSTNAME2, RPCPORT2, PUSHPORT2, FETCHPORT2, REPLICATEPORT2);
+    statusSystem.handleReportWorkerDecommission(
+        Collections.singletonList(worker2), getNewReqeustId());
+    long t = System.currentTimeMillis();
+    heartbeatWorker1(PbWorkerStatus.State.InDecommissionThenIdle, t);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t + 1_000);
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+
+    workerEvent(worker1, WorkerEventType.Recommission);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t + 1_000);
+    heartbeatWorker1(PbWorkerStatus.State.Normal, t + 2_000);
+    assertEquals(Collections.singleton(worker2), new HashSet<>(statusSystem.decommissionWorkers));
+    assertFalse(statusSystem.workerEventInfos.containsKey(worker1));
+    assertTrue(statusSystem.availableWorkers.contains(worker1));
+  }
+
+  @Test
+  public void testRecommissionBeforeAnyDrainHeartbeatRemovesDecommissionWorker() {
+    WorkerInfo worker1 = registerAndReportDecommissionWorker1();
+    long t = System.currentTimeMillis();
+    workerEvent(worker1, WorkerEventType.Recommission);
+    heartbeatWorker1(PbWorkerStatus.State.InDecommissionThenIdle, t);
+    heartbeatWorker1(PbWorkerStatus.State.Normal, t + 1_000);
+    assertFalse(statusSystem.decommissionWorkers.contains(worker1));
+    assertTrue(statusSystem.availableWorkers.contains(worker1));
+  }
+
+  @Test
+  public void testNormalHeartbeatWithoutRecommissionKeepsDecommissionWorker() {
+    WorkerInfo worker1 = registerAndReportDecommissionWorker1();
+    long drainStart = System.currentTimeMillis();
+
+    // Normal heartbeats sent before the worker got DecommissionThenIdle, applied late, with older
+    // and newer state start times.
+    heartbeatWorker1(PbWorkerStatus.State.Normal, drainStart - 60_000);
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+    heartbeatWorker1(PbWorkerStatus.State.Normal, drainStart + 60_000);
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+
+    heartbeatWorker1(PbWorkerStatus.State.InDecommissionThenIdle, drainStart);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, drainStart + 1_000);
+    assertFalse(statusSystem.workerEventInfos.containsKey(worker1));
+    heartbeatWorker1(PbWorkerStatus.State.Normal, drainStart - 5_000);
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+  }
+
+  @Test
+  public void testLatePreDrainNormalBeforeRecommissionDeliveryKeepsWorker() {
+    WorkerInfo worker1 = registerAndReportDecommissionWorker1();
+    long drainStart = System.currentTimeMillis();
+    heartbeatWorker1(PbWorkerStatus.State.InDecommissionThenIdle, drainStart);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, drainStart + 1_000);
+
+    // A Normal heartbeat sent before the drain lands before any reply carried Recommission.
+    workerEvent(worker1, WorkerEventType.Recommission);
+    heartbeatWorker1(PbWorkerStatus.State.Normal, drainStart - 5_000);
+    assertEquals(
+        WorkerEventType.Recommission, statusSystem.workerEventInfos.get(worker1).getEventType());
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+    assertFalse(statusSystem.availableWorkers.contains(worker1));
+
+    // The idle worker's next heartbeat gets Recommission, and its Normal heartbeat completes it.
+    heartbeatWorker1(PbWorkerStatus.State.Idle, drainStart + 1_000);
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+    heartbeatWorker1(PbWorkerStatus.State.Normal, drainStart + 2_000);
+    assertFalse(statusSystem.workerEventInfos.containsKey(worker1));
+    assertFalse(statusSystem.decommissionWorkers.contains(worker1));
+    assertTrue(statusSystem.availableWorkers.contains(worker1));
+  }
+
+  @Test
+  public void testDecommissionReportRetryAfterRecommissionIsIgnored() {
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        getNewReqeustId());
+    WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    List<WorkerInfo> workers = Collections.singletonList(worker1);
+    // MasterClient keeps one request ID across the retries of a report.
+    String reportId = getNewReqeustId();
+    workerEvent(worker1, WorkerEventType.DecommissionThenIdle);
+    statusSystem.handleReportWorkerDecommission(workers, reportId);
+    long t = System.currentTimeMillis();
+    heartbeatWorker1(PbWorkerStatus.State.InDecommissionThenIdle, t);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t + 1_000);
+    workerEvent(worker1, WorkerEventType.Recommission);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t + 1_000);
+    heartbeatWorker1(PbWorkerStatus.State.Normal, t + 2_000);
+    assertFalse(statusSystem.decommissionWorkers.contains(worker1));
+
+    // The original attempt of the acknowledged report lands after the recommission.
+    statusSystem.handleReportWorkerDecommission(workers, reportId);
+    heartbeatWorker1(PbWorkerStatus.State.Normal, t + 3_000);
+    assertFalse(statusSystem.decommissionWorkers.contains(worker1));
+    assertTrue(statusSystem.availableWorkers.contains(worker1));
+
+    // A report from a new drain still counts.
+    workerEvent(worker1, WorkerEventType.DecommissionThenIdle);
+    statusSystem.handleReportWorkerDecommission(workers, getNewReqeustId());
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+  }
+
+  @Test
+  public void testDecommissionReportDelayedPastRecommissionIsIgnored() {
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        getNewReqeustId());
+    WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    List<WorkerInfo> workers = Collections.singletonList(worker1);
+    workerEvent(worker1, WorkerEventType.DecommissionThenIdle);
+    // The worker sends its report when the drain starts, but no attempt is applied until the
+    // drain has been recommissioned.
+    String reportId = getNewReqeustId();
+    long t = System.currentTimeMillis();
+    heartbeatWorker1(PbWorkerStatus.State.InDecommissionThenIdle, t);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t + 1_000);
+    workerEvent(worker1, WorkerEventType.Recommission);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t + 1_000);
+    heartbeatWorker1(PbWorkerStatus.State.Normal, t + 2_000);
+    assertFalse(statusSystem.decommissionWorkers.contains(worker1));
+
+    statusSystem.handleReportWorkerDecommission(workers, reportId);
+    assertFalse(statusSystem.decommissionWorkers.contains(worker1));
+    assertTrue(statusSystem.availableWorkers.contains(worker1));
+
+    // A drain the worker starts after the recommission still counts, with or without an event.
+    statusSystem.handleReportWorkerDecommission(workers, getNewReqeustId());
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+    assertFalse(statusSystem.availableWorkers.contains(worker1));
+  }
+
+  @Test
+  public void testDecommissionReportGuardsSurviveSnapshot() throws Exception {
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        getNewReqeustId());
+    WorkerInfo worker1 = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    List<WorkerInfo> workers = Collections.singletonList(worker1);
+    workerEvent(worker1, WorkerEventType.DecommissionThenIdle);
+    String appliedReportId = getNewReqeustId();
+    statusSystem.handleReportWorkerDecommission(workers, appliedReportId);
+    // Another report of the same drain, never applied before the snapshot.
+    String delayedReportId = getNewReqeustId();
+    long t = System.currentTimeMillis();
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t);
+    workerEvent(worker1, WorkerEventType.Recommission);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t);
+    heartbeatWorker1(PbWorkerStatus.State.Normal, t + 1_000);
+    assertFalse(statusSystem.decommissionWorkers.contains(worker1));
+
+    SingleMasterMetaManager restored = new SingleMasterMetaManager(mockRpcEnv, conf);
+    File snapshot = Files.createTempFile("celeborn-meta", ".snapshot").toFile();
+    try {
+      statusSystem.writeMetaInfoToFile(snapshot);
+      restored.restoreMetaFromFile(snapshot);
+    } finally {
+      snapshot.delete();
+    }
+    assertEquals(
+        Collections.singletonMap(worker1, appliedReportId),
+        new HashMap<>(restored.decommissionReportIds));
+
+    for (AbstractMetaManager system : Arrays.asList(statusSystem, restored)) {
+      system.handleReportWorkerDecommission(workers, appliedReportId);
+      system.handleReportWorkerDecommission(workers, delayedReportId);
+      assertFalse(system.decommissionWorkers.contains(worker1));
+      system.handleReportWorkerDecommission(workers, getNewReqeustId());
+      assertTrue(system.decommissionWorkers.contains(worker1));
+    }
+  }
+
+  /** Recommission event whose getEventType() parks the target thread once. */
+  private static final class ParkingEventInfo extends WorkerEventInfo {
+    final CountDownLatch parked = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    volatile Thread target;
+
+    ParkingEventInfo() {
+      // Already delivered, so the parked heartbeat completes it.
+      super(WorkerEventType.Recommission.getNumber(), System.currentTimeMillis(), true);
+    }
+
+    @Override
+    public WorkerEventType getEventType() {
+      if (Thread.currentThread() == target && parked.getCount() > 0) {
+        parked.countDown();
+        try {
+          release.await();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      return super.getEventType();
+    }
+  }
+
+  @Test
+  public void testDecommissionReportDuringRecommissionHeartbeatIsKept() throws Exception {
+    WorkerInfo worker1 = registerAndReportDecommissionWorker1();
+    long t = System.currentTimeMillis();
+    heartbeatWorker1(PbWorkerStatus.State.InDecommissionThenIdle, t + 1_000);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t + 2_000);
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+
+    // Single master handles RPCs concurrently. Park the recommission heartbeat after it has read
+    // the Recommission event, while the admin decommissions the worker again and it reports and
+    // drains.
+    ParkingEventInfo event = new ParkingEventInfo();
+    statusSystem.workerEventInfos.put(worker1, event);
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> recommission =
+          pool.submit(
+              () -> {
+                event.target = Thread.currentThread();
+                heartbeatWorker1(PbWorkerStatus.State.Normal, t + 3_000);
+              });
+      assertTrue(event.parked.await(30, TimeUnit.SECONDS));
+
+      workerEvent(worker1, WorkerEventType.DecommissionThenIdle);
+      statusSystem.handleReportWorkerDecommission(
+          Collections.singletonList(worker1), getNewReqeustId());
+      heartbeatWorker1(PbWorkerStatus.State.InDecommissionThenIdle, t + 4_000);
+      assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+
+      event.release.countDown();
+      recommission.get(30, TimeUnit.SECONDS);
+    } finally {
+      pool.shutdownNow();
+    }
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+    assertEquals(
+        WorkerEventType.DecommissionThenIdle,
+        statusSystem.workerEventInfos.get(worker1).getEventType());
+  }
+
+  // The reply to Idle call 10 carried Recommission. A delayed Normal from call 5 was sent before
+  // that reply and a duplicate of call 10 is no later, so neither completes it. Call 11 does.
+  @Test
+  public void testDelayedNormalHeartbeatDoesNotCompleteLaterRecommission() {
+    long t = System.currentTimeMillis();
+    WorkerInfo worker1 = drainWorker1(t);
+    workerEvent(worker1, WorkerEventType.Recommission);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t + 2_000, requestIdAt(10));
+
+    heartbeatWorker1(PbWorkerStatus.State.Normal, t - 10_000, requestIdAt(5));
+    assertEquals(
+        WorkerEventType.Recommission, statusSystem.workerEventInfos.get(worker1).getEventType());
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+
+    heartbeatWorker1(PbWorkerStatus.State.Normal, t + 3_000, requestIdAt(10));
+    assertNotNull(statusSystem.workerEventInfos.get(worker1));
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+
+    heartbeatWorker1(PbWorkerStatus.State.Normal, t + 3_000, requestIdAt(11));
+    assertNull(statusSystem.workerEventInfos.get(worker1));
+    assertFalse(statusSystem.decommissionWorkers.contains(worker1));
+  }
+
+  // The reply to call 10 carried Recommission and the worker then started a drain of its own,
+  // reported at call 12. The Normal confirmation from call 11 arrives last and must not end that
+  // drain.
+  @Test
+  public void testOlderRecommissionConfirmationKeepsNewerDrainReport() {
+    long t = System.currentTimeMillis();
+    WorkerInfo worker1 = drainWorker1(t);
+    workerEvent(worker1, WorkerEventType.Recommission);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t + 2_000, requestIdAt(10));
+    statusSystem.handleReportWorkerDecommission(
+        Collections.singletonList(worker1), requestIdAt(12));
+
+    heartbeatWorker1(PbWorkerStatus.State.Normal, t + 3_000, requestIdAt(11));
+    assertNull(statusSystem.workerEventInfos.get(worker1));
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+  }
+
+  // A worker draining one way (InDecommission) ignores Recommission. Its heartbeat at call 20 got
+  // the event in its reply, but the worker never came back, so its late report from call 19 counts.
+  @Test
+  public void testInDecommissionHeartbeatKeepsLateDrainReport() {
+    long t = System.currentTimeMillis();
+    WorkerInfo worker1 = registerWorker1();
+    workerEvent(worker1, WorkerEventType.Decommission);
+    workerEvent(worker1, WorkerEventType.Recommission);
+    heartbeatWorker1(PbWorkerStatus.State.InDecommission, t, requestIdAt(20));
+
+    statusSystem.handleReportWorkerDecommission(
+        Collections.singletonList(worker1), requestIdAt(19));
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+  }
+
+  // A Normal heartbeat at call 900 reads the Recommission event and pauses. Meanwhile the worker is
+  // lost and a new worker process registers on the same address, restarting its call ids. The old
+  // heartbeat must not complete anything for the new worker, whose report at call 3 counts.
+  @Test
+  public void testInFlightHeartbeatDoesNotAffectReregisteredWorker() throws Exception {
+    long t = System.currentTimeMillis();
+    WorkerInfo worker1 = drainWorker1(t);
+    ParkingEventInfo event = new ParkingEventInfo();
+    statusSystem.workerEventInfos.put(worker1, event);
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> recommission =
+          pool.submit(
+              () -> {
+                event.target = Thread.currentThread();
+                heartbeatWorker1(PbWorkerStatus.State.Normal, t + 3_000, requestIdAt(900));
+              });
+      assertTrue(event.parked.await(30, TimeUnit.SECONDS));
+
+      statusSystem.handleWorkerLost(
+          HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1, getNewReqeustId());
+      registerWorker1();
+
+      event.release.countDown();
+      recommission.get(30, TimeUnit.SECONDS);
+    } finally {
+      pool.shutdownNow();
+    }
+    assertFalse(statusSystem.recommissionCallIds.containsKey(worker1));
+
+    workerEvent(worker1, WorkerEventType.DecommissionThenIdle);
+    statusSystem.handleReportWorkerDecommission(Collections.singletonList(worker1), requestIdAt(3));
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+  }
+
+  private WorkerInfo registerAndReportDecommissionWorker1() {
+    WorkerInfo worker1 = registerWorker1();
+    workerEvent(worker1, WorkerEventType.DecommissionThenIdle);
+    statusSystem.handleReportWorkerDecommission(
+        Collections.singletonList(worker1), getNewReqeustId());
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+    return worker1;
+  }
+
+  private WorkerInfo registerWorker1() {
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        getNewReqeustId());
+    return new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+  }
+
+  // Drains worker1 to Idle and leaves it in decommissionWorkers with no pending event.
+  private WorkerInfo drainWorker1(long t) {
+    WorkerInfo worker1 = registerAndReportDecommissionWorker1();
+    heartbeatWorker1(PbWorkerStatus.State.InDecommissionThenIdle, t + 1_000);
+    heartbeatWorker1(PbWorkerStatus.State.Idle, t + 2_000);
+    assertTrue(statusSystem.decommissionWorkers.contains(worker1));
+    assertNull(statusSystem.workerEventInfos.get(worker1));
+    return worker1;
+  }
+
+  private static String requestIdAt(long callId) {
+    return MasterClient.encodeRequestId(UUID.randomUUID().toString(), callId);
+  }
+
+  private void workerEvent(WorkerInfo worker, WorkerEventType eventType) {
+    statusSystem.handleWorkerEvent(
+        eventType.getNumber(), Collections.singletonList(worker), getNewReqeustId());
+  }
+
+  private void heartbeatWorker1(PbWorkerStatus.State state, long stateStartTime) {
+    heartbeatWorker1(state, stateStartTime, getNewReqeustId());
+  }
+
+  private void heartbeatWorker1(PbWorkerStatus.State state, long stateStartTime, String requestId) {
+    statusSystem.handleWorkerHeartbeat(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        disks1,
+        userResourceConsumption1,
+        1,
+        false,
+        new WorkerStatus(state.getNumber(), stateStartTime),
+        requestId);
   }
 
   @Test

@@ -30,6 +30,7 @@ import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.ApplicationMeta;
 import org.apache.celeborn.common.meta.DiskInfo;
+import org.apache.celeborn.common.meta.WorkerEventInfo;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.protocol.*;
@@ -173,7 +174,7 @@ public class MetaHandler {
               workerHeartbeats.size(),
               appHeartbeats.size());
           for (PbMetaWorkerHeartbeatRequest workerHeartbeat : workerHeartbeats) {
-            handleWorkerHeartbeat(workerHeartbeat);
+            handleWorkerHeartbeat(workerHeartbeat, true);
           }
           for (PbMetaAppHeartbeatRequest appHeartbeat : appHeartbeats) {
             handleAppHeartbeat(appHeartbeat);
@@ -209,7 +210,7 @@ public class MetaHandler {
           break;
 
         case WorkerHeartbeat:
-          handleWorkerHeartbeat(request.getWorkerHeartbeatRequest());
+          handleWorkerHeartbeat(request.getWorkerHeartbeatRequest(), false);
           break;
 
         case RegisterWorker:
@@ -266,8 +267,16 @@ public class MetaHandler {
           List<PbWorkerInfo> workerAddresses = request.getWorkerEventRequest().getWorkersList();
           List<WorkerInfo> workerInfoList =
               workerAddresses.stream().map(MetaUtil::pbInfoToInfo).collect(Collectors.toList());
+          // Entries from an older leader carry no start time, so each replica uses its own clock
+          // and the event is matched by type alone.
+          boolean sharedStartTime = request.getWorkerEventRequest().hasEventStartTime();
           metaSystem.updateWorkerEventMeta(
-              request.getWorkerEventRequest().getWorkerEventType().getNumber(), workerInfoList);
+              request.getWorkerEventRequest().getWorkerEventType().getNumber(),
+              workerInfoList,
+              sharedStartTime
+                  ? request.getWorkerEventRequest().getEventStartTime()
+                  : System.currentTimeMillis(),
+              sharedStartTime);
           break;
 
         case ApplicationMeta:
@@ -288,7 +297,11 @@ public class MetaHandler {
               request.getReportWorkerDecommissionRequest().getWorkersList();
           List<WorkerInfo> decommissionWorkers =
               decommissionList.stream().map(MetaUtil::pbInfoToInfo).collect(Collectors.toList());
-          metaSystem.updateMetaByReportWorkerDecommission(decommissionWorkers);
+          metaSystem.updateMetaByReportWorkerDecommission(
+              decommissionWorkers,
+              request.getRequestId(),
+              HAMasterMetaManager.callIdOf(
+                  request.getReportWorkerDecommissionRequest().getRequestId()));
           break;
 
         default:
@@ -306,7 +319,8 @@ public class MetaHandler {
     return responseBuilder.build();
   }
 
-  private void handleWorkerHeartbeat(PbMetaWorkerHeartbeatRequest workerHeartbeat) {
+  private void handleWorkerHeartbeat(
+      PbMetaWorkerHeartbeatRequest workerHeartbeat, boolean batched) {
     String host = workerHeartbeat.getHost();
     int rpcPort = workerHeartbeat.getRpcPort();
     int pushPort = workerHeartbeat.getPushPort();
@@ -338,7 +352,15 @@ public class MetaHandler {
         diskInfos,
         workerHeartbeat.getTime(),
         workerStatus,
-        highWorkload);
+        highWorkload,
+        batched,
+        workerHeartbeat.hasDeliveredEventStartTime() && workerHeartbeat.hasDeliveredEventType()
+            ? new WorkerEventInfo(
+                workerHeartbeat.getDeliveredEventType(),
+                workerHeartbeat.getDeliveredEventStartTime())
+            : null,
+        workerHeartbeat.hasDeliveredCallId() ? workerHeartbeat.getDeliveredCallId() : null,
+        workerHeartbeat.hasCallId() ? workerHeartbeat.getCallId() : null);
   }
 
   private void handleAppHeartbeat(PbMetaAppHeartbeatRequest appHeartbeat) {
